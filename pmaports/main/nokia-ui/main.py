@@ -18,14 +18,14 @@ import subprocess
 import threading
 import dbus
 import dbus.mainloop.glib
-import dbus.service
 from gi.repository import GLib
 import slint
+
+from bluetooth_authorization_agent import BluezAgent, trust_device
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_BT_NAME = "THE MTRX HANDSET"
-BLUEZ_AGENT_PATH = "/org/nokia/BtAgent"
 INACTIVITY_TIMEOUT_SEC = 20
 CALL_ENDED_HOLD_MS = 1500
 PAIRING_BANNER_MS = 3000
@@ -385,44 +385,6 @@ def set_kbd_backlight(on: bool) -> None:
         pass
 
 
-class BluezAgent(dbus.service.Object):
-    """Auto-accepting NoInputNoOutput BlueZ pairing/authorization agent."""
-
-    def __init__(self, bus: dbus.SystemBus, path: str) -> None:
-        super().__init__(bus, path)
-        self._bus = bus
-
-    def _trust_device(self, device_path: str) -> None:
-        if not device_path:
-            return
-        try:
-            proxy = self._bus.get_object("org.bluez", device_path)
-            props = dbus.Interface(proxy, "org.freedesktop.DBus.Properties")
-            props.Set("org.bluez.Device1", "Trusted", dbus.Boolean(True))
-        except dbus.exceptions.DBusException:
-            pass
-
-    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
-    def Release(self) -> None:
-        pass
-
-    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
-    def Cancel(self) -> None:
-        pass
-
-    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
-    def AuthorizeService(self, device: str, uuid: str) -> None:
-        self._trust_device(str(device))
-
-    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
-    def RequestConfirmation(self, device: str, passkey: int) -> None:
-        self._trust_device(str(device))
-
-    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
-    def RequestAuthorization(self, device: str) -> None:
-        self._trust_device(str(device))
-
-
 class BluezManager:
     """Hosts org.bluez.Agent1 and manages Adapter1/Device1 pairing on system D-Bus."""
 
@@ -446,7 +408,7 @@ class BluezManager:
         dbus.mainloop.glib.threads_init()
         self.bus = dbus.SystemBus()
         self.loop = GLib.MainLoop()
-        self.agent = BluezAgent(self.bus, BLUEZ_AGENT_PATH)
+        self.agent = BluezAgent(self.bus)
 
         self.bus.add_signal_receiver(
             self._on_properties_changed,
@@ -487,15 +449,8 @@ class BluezManager:
         )
 
     def _register_agent(self) -> None:
-        if self.bus is None:
-            return
-        try:
-            obj = self.bus.get_object("org.bluez", "/org/bluez")
-            mgr = dbus.Interface(obj, "org.bluez.AgentManager1")
-            mgr.RegisterAgent(BLUEZ_AGENT_PATH, "NoInputNoOutput")
-            mgr.RequestDefaultAgent(BLUEZ_AGENT_PATH)
-        except dbus.exceptions.DBusException:
-            pass
+        if self.agent is not None:
+            self.agent.register()
 
     def _set_adapter_prop(self, prop: str, val: object) -> bool:
         if self.bus is None:
@@ -509,14 +464,7 @@ class BluezManager:
             return False
 
     def _trust_device(self, dev_path: str) -> None:
-        if self.bus is None or not dev_path:
-            return
-        try:
-            obj = self.bus.get_object("org.bluez", dev_path)
-            props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
-            props.Set("org.bluez.Device1", "Trusted", dbus.Boolean(True))
-        except dbus.exceptions.DBusException:
-            pass
+        trust_device(self.bus, dev_path)
 
     @staticmethod
     def _mac_from_path(dev_path: str) -> str:

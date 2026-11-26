@@ -1,7 +1,7 @@
 # Maintainer:
 pkgname=nokia-ui
 pkgver=0.1.0
-pkgrel=15
+pkgrel=16
 pkgdesc="Minimal Python + Slint KMS/DRM UI for Nokia 8110 4G"
 url="https://postmarketos.org"
 arch="noarch"
@@ -12,6 +12,7 @@ subpackages="$pkgname-openrc"
 install="$pkgname-openrc.post-install"
 source="
 	main.py
+	bluetooth_authorization_agent.py
 	main.slint
 	main_view.slint
 	ui_common.slint
@@ -30,6 +31,8 @@ builddir="$srcdir"
 package() {
 	install -Dm755 "$builddir/main.py" \
 		"$pkgdir/usr/share/nokia-ui/main.py"
+	install -Dm644 "$builddir/bluetooth_authorization_agent.py" \
+		"$pkgdir/usr/share/nokia-ui/bluetooth_authorization_agent.py"
 	for _f in "$builddir"/*.slint; do
 		install -Dm644 "$_f" \
 			"$pkgdir/usr/share/nokia-ui/$(basename "$_f")"
@@ -45,7 +48,8 @@ openrc() {
 		"$subpkgdir/etc/runlevels/default/nokia-ui"
 }
 sha512sums="
-819a4c2eb023aec4590bc323afe95a5684818ddcf251382dfacab0daeec8d1f770a2c4a6b428fcec9ff7314cfc61e730c8fc2514a5975770f51c9b75d738f8d7  main.py
+324760cd4a07f7a71a4c4547e834d47e33785fde8cd8d247306d76917bff2af1cfebddcd0a6fb2bf4a3ecdb8ff923fac1b0c3e9673b3215e0babcfdcf76ae614  main.py
+48b88b8fbd830a4b1ad325c963879f4a218f01adb8e6e99c60c3cc0d808157a758ed75a84868ce9c91c6045228c82c4b1a313b093b951cfe1c59871b766120ca  bluetooth_authorization_agent.py
 d3c9dc7d94fca745794a8e8f3da05ef6c2f279f276266411f6b76b63d58b4c74181936571b057640cb93670705d65bb8420f20126898cf1c73f79e5b38cf361e  main.slint
 d1bc73229db304d3340b181f9974452652abe5cc0008cc79eb4defc78da7b2f48fc4d6c393350948e21788395e4027aa9f00c494083a09c3cd1fe5956cf704d8  main_view.slint
 6784bf68d7a4f99ad84dd232eec0957b9708654ae03fb2936684ad60d41e1b779a07df6770f0768fa71b8063f383b62517e73553aff05248ee06cc40d730efcd  ui_common.slint
