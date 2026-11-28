@@ -3,6 +3,7 @@ import { Theme, StatusBar, SoftkeyBar } from "ui_common.slint";
 // Screen 4: Call Terminated Screen (CALL_TERMINATED)
 export component CallEndedScreen inherits Rectangle {
     in property <int> battery-percent: 85;
+    in property <bool> battery-charging: false;
 
     width: 240px;
     height: 320px;
@@ -13,6 +14,7 @@ export component CallEndedScreen inherits Rectangle {
             status-text: "CALL ENDED";
             status-color: Theme.danger;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
         }
 
         // Main Viewport
