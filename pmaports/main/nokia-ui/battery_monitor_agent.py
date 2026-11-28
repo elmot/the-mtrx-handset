@@ -7,10 +7,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import logging
 import os
-import queue
 import socket
 import threading
-from typing import Annotated, Any
+from typing import Annotated, Any, Protocol
 
 from dbus_fast import BusType, DBusError, Message, MessageType, PropertyAccess, Variant
 from dbus_fast.aio import MessageBus
@@ -30,6 +29,12 @@ _LOGGER = logging.getLogger(__name__)
 POWER_SUPPLY_DIR = "/sys/class/power_supply"
 DEFAULT_POLL_INTERVAL_SEC = 10
 NETLINK_KOBJECT_UEVENT = 15
+
+LOW_BATTERY_THRESHOLD_PERCENT = 15
+LOW_BATTERY_VIBRATE_POWER_PERCENT = 30
+LOW_BATTERY_VIBRATE_ON_MS = 300
+LOW_BATTERY_VIBRATE_OFF_MS = 300
+LOW_BATTERY_VIBRATE_LOOPS = 5
 
 GATT_APP_PATH = "/org/nokia/BtGatt"
 GATT_SVC_PATH = "/org/nokia/BtGatt/service0"
@@ -57,6 +62,16 @@ DBusManagedObjects = Annotated[
 ]
 
 
+class PatternVibrator(Protocol):
+    async def play_pattern(
+        self,
+        power_percent: float,
+        on_ms: int,
+        off_ms: int,
+        loops: int,
+    ) -> None: ...
+
+
 @dataclass(frozen=True)
 class BatteryState:
     percent: int
@@ -65,6 +80,10 @@ class BatteryState:
     discharging: bool = True
     full: bool = False
     ext_power: bool = False
+
+    @property
+    def charger_connected(self) -> bool:
+        return self.ext_power or self.charging or self.full
 
 
 def _read_sysfs_str(path: str) -> str | None:
@@ -288,22 +307,32 @@ class _GattBatteryApplication(ServiceInterface):
 
 @with_worker
 class BatteryMonitorAgent:
-    """Monitors Linux power_supply state for nokia-ui and BlueZ GATT (0x180F)."""
+    """In-process PynneX daemon monitoring battery/charger, GATT (0x180F), and low-battery alert."""
 
     def __init__(
         self,
-        out_queue: queue.SimpleQueue[tuple[str, object]] | None = None,
         *,
+        vibrator: PatternVibrator | None = None,
         power_supply_dir: str = POWER_SUPPLY_DIR,
-        poll_interval_sec: int = DEFAULT_POLL_INTERVAL_SEC,
+        poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
         enable_gatt: bool = True,
         bus_factory: Callable[[], Awaitable[MessageBus]] | None = None,
+        low_battery_threshold: int = LOW_BATTERY_THRESHOLD_PERCENT,
+        vibrate_power_percent: float = LOW_BATTERY_VIBRATE_POWER_PERCENT,
+        vibrate_on_ms: int = LOW_BATTERY_VIBRATE_ON_MS,
+        vibrate_off_ms: int = LOW_BATTERY_VIBRATE_OFF_MS,
+        vibrate_loops: int = LOW_BATTERY_VIBRATE_LOOPS,
     ) -> None:
-        self.out_queue = out_queue
+        self._vibrator = vibrator
         self._power_supply_dir = power_supply_dir
         self._poll_interval_sec = poll_interval_sec
         self._enable_gatt = enable_gatt
         self._bus_factory = bus_factory or _default_system_bus
+        self._low_battery_threshold = low_battery_threshold
+        self._vibrate_power_percent = vibrate_power_percent
+        self._vibrate_on_ms = vibrate_on_ms
+        self._vibrate_off_ms = vibrate_off_ms
+        self._vibrate_loops = vibrate_loops
 
         self._lock = threading.Lock()
         self.battery_state: BatteryState | None = None
@@ -316,6 +345,8 @@ class BatteryMonitorAgent:
         self._gatt_registering = False
         self._uevent_sock: socket.socket | None = None
         self._poll_task: asyncio.Task[Any] | None = None
+        self._alert_task: asyncio.Task[Any] | None = None
+        self._low_battery_alerted = False
         self._tasks: set[asyncio.Task[Any]] = set()
         self._worker_ready = False
 
@@ -324,20 +355,25 @@ class BatteryMonitorAgent:
         self._notify_gatt.connect(
             self, self._on_notify_gatt, conn_type=NxConnectionType.QUEUED_CONNECTION
         )
-
-        if self.out_queue is not None:
-            q = self.out_queue
-            self.battery_state_changed.connect(
-                lambda state: q.put(("BatteryState", state))
-            )
+        self._state_updated.connect(
+            self, self._on_state_updated, conn_type=NxConnectionType.QUEUED_CONNECTION
+        )
 
     @signal
     def battery_state_changed(self, state: BatteryState):
-        """Emitted when battery percentage or charging state changes."""
+        """Emitted when battery percentage or charger status changes."""
+
+    @signal
+    def low_battery_alert(self, percent: int):
+        """Emitted once when charge drops below threshold while charger is disconnected."""
 
     @signal
     def _notify_gatt(self):
         """Internal signal queued onto the worker loop to emit GATT notifications."""
+
+    @signal
+    def _state_updated(self, state: BatteryState):
+        """Internal signal queued onto the worker loop to evaluate low-battery alert."""
 
     def _spawn_task(self, coro: Awaitable[Any]) -> None:
         task = asyncio.ensure_future(coro)
@@ -367,7 +403,7 @@ class BatteryMonitorAgent:
         return BatteryState(percent=0, present=False, discharging=False)
 
     def poll_once(self, *, force_emit: bool = False) -> BatteryState | None:
-        """Read sysfs power_supply and emit BatteryState + GATT notifications on change."""
+        """Read sysfs power_supply and emit state/GATT/low-battery updates on change."""
         new_state = read_power_supply(self._power_supply_dir)
         if new_state is None:
             return None
@@ -380,8 +416,54 @@ class BatteryMonitorAgent:
             self.battery_state_changed.emit(new_state)
             if changed and self._gatt_chars and self._worker_ready:
                 self._notify_gatt.emit()
+            if self._worker_ready:
+                self._state_updated.emit(new_state)
 
         return new_state
+
+    def _cancel_alert_task(self) -> None:
+        task = self._alert_task
+        self._alert_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _run_low_battery_vibration(self) -> None:
+        if self._vibrator is None:
+            return
+        try:
+            await self._vibrator.play_pattern(
+                power_percent=self._vibrate_power_percent,
+                on_ms=self._vibrate_on_ms,
+                off_ms=self._vibrate_off_ms,
+                loops=self._vibrate_loops,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.warning("Low-battery vibration alert failed: %s", exc)
+        finally:
+            if self._alert_task is asyncio.current_task():
+                self._alert_task = None
+
+    @slot
+    def _on_state_updated(self, state: BatteryState) -> None:
+        if state.charger_connected:
+            self._low_battery_alerted = False
+            self._cancel_alert_task()
+            return
+
+        if (
+            state.present
+            and state.percent < self._low_battery_threshold
+            and not self._low_battery_alerted
+        ):
+            self._low_battery_alerted = True
+            self.low_battery_alert.emit(state.percent)
+            if self._vibrator is not None:
+                self._cancel_alert_task()
+                self._alert_task = asyncio.create_task(
+                    self._run_low_battery_vibration()
+                )
 
     @slot
     async def _on_started(self) -> None:
@@ -404,6 +486,14 @@ class BatteryMonitorAgent:
             except asyncio.CancelledError:
                 pass
             self._poll_task = None
+
+        if self._alert_task is not None:
+            self._alert_task.cancel()
+            try:
+                await self._alert_task
+            except asyncio.CancelledError:
+                pass
+            self._alert_task = None
 
         for task in list(self._tasks):
             task.cancel()

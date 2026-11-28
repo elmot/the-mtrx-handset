@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ctypes
 from datetime import timedelta
 import errno
 import fcntl
@@ -18,9 +17,14 @@ import subprocess
 import threading
 import slint
 
-from battery_monitor_agent import BatteryMonitorAgent, BatteryState
+from battery_monitor_agent import (
+    BatteryMonitorAgent,
+    BatteryState,
+    read_power_supply,
+)
 from bluetooth_manager import DEFAULT_BT_NAME, BluezManager
 from display_backlight_agent import DisplayBacklightAgent
+from vibrator import Vibrator
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -28,13 +32,7 @@ CALL_ENDED_HOLD_MS = 1500
 PAIRING_BANNER_MS = 3000
 RING_VIBRATE_INTERVAL_MS = 2000
 
-VIBRATOR_BY_PATH = (
-    "/dev/input/by-path/"
-    "platform-200f000.spmi-platform-200f000.spmi:pmic@1:vibrator@c000-event"
-)
-
 # Linux input / ioctl definitions (generic asm-generic ABI: ARM + x86_64)
-_IOC_WRITE = 1
 _IOC_READ = 2
 
 
@@ -55,7 +53,6 @@ INPUT_EVENT_STRUCT = struct.Struct("LLHHi")
 
 EV_KEY = 0x01
 EV_SW = 0x05
-EV_FF = 0x15
 
 SW_KEYPAD_SLIDE = 0x0A
 SW_MAX = 0x10
@@ -85,67 +82,6 @@ EVDEV_KEY_MAP = {
 }
 
 EVDEV_TARGET_NAMES = {"keypad", "gpio-keys", "pm8941_resin"}
-
-
-# Force-feedback structs matching <linux/input.h> ABI on both 32-bit and 64-bit Linux
-class _FFTrigger(ctypes.Structure):
-    _fields_ = [("button", ctypes.c_uint16), ("interval", ctypes.c_uint16)]
-
-
-class _FFReplay(ctypes.Structure):
-    _fields_ = [("length", ctypes.c_uint16), ("delay", ctypes.c_uint16)]
-
-
-class _FFEnvelope(ctypes.Structure):
-    _fields_ = [
-        ("attack_length", ctypes.c_uint16),
-        ("attack_level", ctypes.c_uint16),
-        ("fade_length", ctypes.c_uint16),
-        ("fade_level", ctypes.c_uint16),
-    ]
-
-
-class _FFPeriodicEffect(ctypes.Structure):
-    _fields_ = [
-        ("waveform", ctypes.c_uint16),
-        ("period", ctypes.c_uint16),
-        ("magnitude", ctypes.c_int16),
-        ("offset", ctypes.c_int16),
-        ("phase", ctypes.c_uint16),
-        ("envelope", _FFEnvelope),
-        ("custom_len", ctypes.c_uint32),
-        ("custom_data", ctypes.c_void_p),
-    ]
-
-
-class _FFRumbleEffect(ctypes.Structure):
-    _fields_ = [
-        ("strong_magnitude", ctypes.c_uint16),
-        ("weak_magnitude", ctypes.c_uint16),
-    ]
-
-
-class _FFUnion(ctypes.Union):
-    _fields_ = [
-        ("periodic", _FFPeriodicEffect),
-        ("rumble", _FFRumbleEffect),
-    ]
-
-
-class _FFEffect(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_uint16),
-        ("id", ctypes.c_int16),
-        ("direction", ctypes.c_uint16),
-        ("trigger", _FFTrigger),
-        ("replay", _FFReplay),
-        ("u", _FFUnion),
-    ]
-
-
-FF_RUMBLE = 0x50
-EVIOCSFF = _ioc(_IOC_WRITE, ord("E"), 0x80, ctypes.sizeof(_FFEffect))
-EVIOCRMFF = _ioc(_IOC_WRITE, ord("E"), 0x81, ctypes.sizeof(ctypes.c_int))
 
 
 def _hfp_sock_path() -> str:
@@ -187,66 +123,6 @@ def _read_evdev_switch(fd: int, sw_code: int) -> bool | None:
         return bool((buf[sw_code // 8] >> (sw_code % 8)) & 1)
     except OSError:
         return None
-
-
-class VibratorRinger:
-    """Drives the PM8909 haptic vibrator during incoming calls."""
-
-    def __init__(self) -> None:
-        self.fd: int = -1
-        self.effect_id: int = -1
-        self._open_device()
-
-    def _open_device(self) -> None:
-        candidates: list[str] = []
-        if os.path.exists(VIBRATOR_BY_PATH):
-            candidates.append(VIBRATOR_BY_PATH)
-        else:
-            for path in sorted(glob.glob("/dev/input/event*")):
-                try:
-                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                    name = _read_evdev_name(fd).lower()
-                    os.close(fd)
-                    if "vib" in name:
-                        candidates.append(path)
-                except OSError:
-                    continue
-
-        for path in candidates:
-            try:
-                fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
-            except OSError:
-                continue
-            eff = _FFEffect()
-            eff.type = FF_RUMBLE
-            eff.id = -1
-            eff.replay.length = 600
-            eff.replay.delay = 0
-            eff.u.rumble.strong_magnitude = 0x5000
-            eff.u.rumble.weak_magnitude = 0x5000
-            try:
-                fcntl.ioctl(fd, EVIOCSFF, eff)
-                self.fd = fd
-                self.effect_id = eff.id
-                return
-            except OSError:
-                os.close(fd)
-
-    def pulse(self) -> None:
-        if self.fd < 0 or self.effect_id < 0:
-            return
-        try:
-            os.write(self.fd, INPUT_EVENT_STRUCT.pack(0, 0, EV_FF, self.effect_id, 1))
-        except OSError:
-            pass
-
-    def stop(self) -> None:
-        if self.fd < 0 or self.effect_id < 0:
-            return
-        try:
-            os.write(self.fd, INPUT_EVENT_STRUCT.pack(0, 0, EV_FF, self.effect_id, 0))
-        except OSError:
-            pass
 
 
 class EvdevInputReader:
@@ -387,10 +263,13 @@ class NokiaUi:
         self.prev_screen = self._screen_val("home")
 
         self.backlight = DisplayBacklightAgent(self.ev_queue)
-        self.ringer = VibratorRinger()
+        self.vibrator = Vibrator()
         self.evdev = EvdevInputReader(self.ev_queue)
         self.bluez = BluezManager(self.ev_queue)
-        self.battery = BatteryMonitorAgent(self.ev_queue)
+        self.battery = BatteryMonitorAgent(vibrator=self.vibrator)
+        self.battery.battery_state_changed.connect(
+            lambda state: self.ev_queue.put(("BatteryState", state))
+        )
         self._init_sync_done = False
         self._init_sync_attempts = 0
         self._awaiting_pairing_active = False
@@ -435,7 +314,7 @@ class NokiaUi:
     def _start_ringer(self) -> None:
         if self.win.ring_silenced:
             return
-        self.ringer.pulse()
+        self.vibrator.pulse()
         self.ring_timer.start(
             slint.TimerMode.Repeated,
             timedelta(milliseconds=RING_VIBRATE_INTERVAL_MS),
@@ -444,13 +323,13 @@ class NokiaUi:
 
     def _on_ring_tick(self) -> None:
         if self._is_screen("incoming_call") and not self.win.ring_silenced:
-            self.ringer.pulse()
+            self.vibrator.pulse()
         else:
             self._stop_ringer()
 
     def _stop_ringer(self) -> None:
         self.ring_timer.stop()
-        self.ringer.stop()
+        self.vibrator.stop()
 
     def _flash_banner(self, text: str) -> None:
         self.win.status_banner = text
@@ -795,6 +674,7 @@ class NokiaUi:
             elif kind == "BatteryState":
                 if isinstance(payload, BatteryState):
                     self.win.battery_percent = payload.percent
+                    self.win.battery_charging = payload.charger_connected
 
     def run(self) -> None:
         if self.evdev.start():
@@ -809,7 +689,10 @@ class NokiaUi:
                 timedelta(milliseconds=500),
                 self._retry_initial_status,
             )
-        self.battery.poll_once(force_emit=True)
+        initial_bat = read_power_supply()
+        if initial_bat is not None:
+            self.win.battery_percent = initial_bat.percent
+            self.win.battery_charging = initial_bat.charger_connected
         self.battery.start()
         self.bluez.start()
         threading.Thread(target=self._dbus_listener, daemon=True).start()
@@ -825,6 +708,7 @@ class NokiaUi:
                     worker.stop(wait=True, timeout=2.0)
                 except RuntimeError:
                     pass
+            self.vibrator.close()
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ export component HomeScreen inherits Rectangle {
     in property <string> paired-device-name: "";
     in property <bool> slider-open: true;
     in property <int> battery-percent: 85;
+    in property <bool> battery-charging: false;
     in property <string> status-banner: "";
 
     callback pair-clicked();
@@ -20,6 +21,7 @@ export component HomeScreen inherits Rectangle {
             status-text: root.bt-connected ? "CONNECTED" : "DISCONNECTED";
             status-color: root.bt-connected ? Theme.success : Theme.warning;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
         }
 
         // Main Viewport
