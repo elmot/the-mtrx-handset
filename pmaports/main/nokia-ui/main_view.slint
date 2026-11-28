@@ -31,6 +31,7 @@ export component MainView inherits Rectangle {
     in-out property <string> local-bt-name: "BananaPhone";
     in-out property <bool> slider-open: true;
     in-out property <int> battery-percent: 85;
+    in-out property <bool> battery-charging: false;
 
     // Call state
     in-out property <string> caller-id: "";
@@ -84,6 +85,7 @@ export component MainView inherits Rectangle {
             paired-device-name: root.paired-device-name;
             slider-open: root.slider-open;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
             pair-clicked => { root.soft-left(); }
             off-clicked => { root.soft-right(); }
         }
@@ -92,6 +94,7 @@ export component MainView inherits Rectangle {
             caller-id: root.caller-id;
             ring-silenced: root.ring-silenced;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
             answer-clicked => { root.soft-left(); }
             reject-clicked => { root.soft-right(); }
         }
@@ -102,17 +105,20 @@ export component MainView inherits Rectangle {
             volume-percent: root.volume-percent;
             slider-open: root.slider-open;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
             toggle-sink-clicked => { root.soft-left(); }
             end-call-clicked => { root.soft-right(); }
         }
 
         if root.active-screen == ScreenId.call-ended: CallEndedScreen {
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
         }
 
         if root.active-screen == ScreenId.unpair: UnpairConfirmScreen {
             paired-device-name: root.paired-device-name;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
             cancel-clicked => { root.soft-left(); }
             unpair-clicked => { root.soft-right(); }
         }
@@ -121,12 +127,14 @@ export component MainView inherits Rectangle {
             device-name: root.local-bt-name;
             timed-out: root.pairing-timed-out;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
             retry-pair-clicked => { root.soft-left(); }
             back-clicked => { root.soft-right(); }
         }
 
         if root.active-screen == ScreenId.power-off: PowerOffScreen {
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
             yes-clicked => { root.soft-left(); }
             no-clicked => { root.soft-right(); }
         }

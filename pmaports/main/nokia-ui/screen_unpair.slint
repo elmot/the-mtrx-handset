@@ -4,6 +4,7 @@ import { Theme, StatusBar, SoftkeyBar } from "ui_common.slint";
 export component UnpairConfirmScreen inherits Rectangle {
     in property <string> paired-device-name: "Pixel 8 Pro";
     in property <int> battery-percent: 85;
+    in property <bool> battery-charging: false;
 
     callback cancel-clicked();
     callback unpair-clicked();
@@ -17,6 +18,7 @@ export component UnpairConfirmScreen inherits Rectangle {
             status-text: "BLUETOOTH";
             status-color: Theme.accent;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
         }
 
         // Main Viewport

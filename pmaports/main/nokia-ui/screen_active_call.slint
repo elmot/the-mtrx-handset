@@ -8,6 +8,7 @@ export component ActiveCallScreen inherits Rectangle {
     in property <int> volume-percent: 65;
     in property <bool> slider-open: true;
     in property <int> battery-percent: 85;
+    in property <bool> battery-charging: false;
 
     callback toggle-sink-clicked();
     callback end-call-clicked();
@@ -21,6 +22,7 @@ export component ActiveCallScreen inherits Rectangle {
             status-text: "IN CALL";
             status-color: Theme.accent;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
         }
 
         // Main Viewport

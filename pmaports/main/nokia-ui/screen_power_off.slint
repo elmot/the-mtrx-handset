@@ -3,6 +3,7 @@ import { Theme, StatusBar, SoftkeyBar } from "ui_common.slint";
 // Screen 7: Power Off Confirmation (POWER_OFF_DIALOG)
 export component PowerOffScreen inherits Rectangle {
     in property <int> battery-percent: 85;
+    in property <bool> battery-charging: false;
 
     callback yes-clicked();
     callback no-clicked();
@@ -16,6 +17,7 @@ export component PowerOffScreen inherits Rectangle {
             status-text: "POWER OFF";
             status-color: Theme.danger;
             battery-percent: root.battery-percent;
+            battery-charging: root.battery-charging;
         }
 
         // Main Viewport
