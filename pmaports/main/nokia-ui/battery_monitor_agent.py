@@ -360,11 +360,11 @@ class BatteryMonitorAgent:
         )
 
     @signal
-    def battery_state_changed(self, state: BatteryState):
+    def battery_state_changed(self, state: BatteryState, /):
         """Emitted when battery percentage or charger status changes."""
 
     @signal
-    def low_battery_alert(self, percent: int):
+    def low_battery_alert(self, percent: int, /):
         """Emitted once when charge drops below threshold while charger is disconnected."""
 
     @signal
@@ -372,7 +372,7 @@ class BatteryMonitorAgent:
         """Internal signal queued onto the worker loop to emit GATT notifications."""
 
     @signal
-    def _state_updated(self, state: BatteryState):
+    def _state_updated(self, state: BatteryState, /):
         """Internal signal queued onto the worker loop to evaluate low-battery alert."""
 
     def _spawn_task(self, coro: Awaitable[Any]) -> None:

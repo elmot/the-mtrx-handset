@@ -88,11 +88,12 @@ class BluezManager:
         bonded_addr: str,
         pairing_active: bool,
         local_name: str,
+        /,
     ):
         """Emitted when Bluetooth bonding, adapter alias, or pairing state changes."""
 
     @signal
-    def pairing_succeeded(self, dev_name: str, dev_addr: str):
+    def pairing_succeeded(self, dev_name: str, dev_addr: str, /):
         """Emitted when a new peer finishes pairing."""
 
     @signal
@@ -100,7 +101,7 @@ class BluezManager:
         """Emitted when enabling pairing/discoverability fails."""
 
     @signal
-    def _command(self, action: str):
+    def _command(self, action: str, /):
         """Internal command signal queued onto the worker's asyncio loop."""
 
     def _spawn_task(self, coro: Awaitable[Any]) -> None:

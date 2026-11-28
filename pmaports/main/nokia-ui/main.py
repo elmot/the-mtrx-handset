@@ -634,14 +634,14 @@ class NokiaUi:
             elif kind == "slider":
                 is_open = payload[0] if isinstance(payload, tuple) else bool(payload)
                 self.on_slider_changed(bool(is_open))
-            elif kind == "CallState":
-                connected, state, caller = payload  # type: ignore[misc]
+            elif kind == "CallState" and isinstance(payload, tuple):
+                connected, state, caller = payload
                 self._handle_call_state(bool(connected), str(state), str(caller))
-            elif kind == "AudioState":
-                output, vgs, _vgm, _muted = payload  # type: ignore[misc]
+            elif kind == "AudioState" and isinstance(payload, tuple):
+                output, vgs, _vgm, _muted = payload
                 self._apply_audio_state(str(output), int(vgs))
-            elif kind == "BluezBondState":
-                bonded, dev_name, dev_addr, pairing_active, local_name = payload  # type: ignore[misc]
+            elif kind == "BluezBondState" and isinstance(payload, tuple):
+                bonded, dev_name, dev_addr, pairing_active, local_name = payload
                 if local_name:
                     self.win.local_bt_name = str(local_name)
                 self._handle_bond_state(
@@ -650,8 +650,8 @@ class NokiaUi:
                     str(dev_addr),
                     bool(pairing_active),
                 )
-            elif kind == "BluezPairingSuccess":
-                dev_name, dev_addr = payload  # type: ignore[misc]
+            elif kind == "BluezPairingSuccess" and isinstance(payload, tuple):
+                dev_name, dev_addr = payload
                 label = str(dev_name) or str(dev_addr)
                 self._awaiting_pairing_active = False
                 self.win.pairing_timed_out = False
@@ -665,16 +665,15 @@ class NokiaUi:
                 if self._is_screen("pairing"):
                     self.win.pairing_timed_out = True
                 self.backlight.on_pairing_state(False)
-            elif kind == "BacklightTimeout":
-                if self.backlight.handle_timeout(int(payload)):  # type: ignore[arg-type]
+            elif kind == "BacklightTimeout" and isinstance(payload, int):
+                if self.backlight.handle_timeout(payload):
                     if not self._is_screen("active_call") and not self._is_screen(
                         "incoming_call"
                     ):
                         self.set_screen("sleep")
-            elif kind == "BatteryState":
-                if isinstance(payload, BatteryState):
-                    self.win.battery_percent = payload.percent
-                    self.win.battery_charging = payload.charger_connected
+            elif kind == "BatteryState" and isinstance(payload, BatteryState):
+                self.win.battery_percent = payload.percent
+                self.win.battery_charging = payload.charger_connected
 
     def run(self) -> None:
         if self.evdev.start():
