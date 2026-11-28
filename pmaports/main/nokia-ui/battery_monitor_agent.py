@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+import logging
 import os
 import queue
 import socket
 import threading
-import dbus
-import dbus.mainloop.glib
-import dbus.service
-from gi.repository import GLib
+from typing import Annotated, Any
 
-from bluetooth_manager import ensure_glib_mainloop
+from dbus_fast import BusType, DBusError, Message, MessageType, PropertyAccess, Variant
+from dbus_fast.aio import MessageBus
+from dbus_fast.annotations import (
+    DBusBool,
+    DBusBytes,
+    DBusDict,
+    DBusObjectPath,
+    DBusSignature,
+    DBusStr,
+)
+from dbus_fast.service import ServiceInterface, dbus_method, dbus_property
+from pynnex import NxConnectionType, signal, slot, with_worker
+
+_LOGGER = logging.getLogger(__name__)
 
 POWER_SUPPLY_DIR = "/sys/class/power_supply"
 DEFAULT_POLL_INTERVAL_SEC = 10
@@ -30,11 +42,19 @@ GATT_CHAR_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
 GATT_CHAR_POWER_UUID = "00002a1a-0000-1000-8000-00805f9b34fb"
 GATT_CHAR_STATUS_UUID = "00002bed-0000-1000-8000-00805f9b34fb"
 
+BLUEZ_BUS_NAME = "org.bluez"
+BLUEZ_ADAPTER_PATH = "/org/bluez/hci0"
 GATT_SERVICE_IFACE = "org.bluez.GattService1"
 GATT_CHRC_IFACE = "org.bluez.GattCharacteristic1"
 GATT_MANAGER_IFACE = "org.bluez.GattManager1"
+DBUS_IFACE = "org.freedesktop.DBus"
 DBUS_OM_IFACE = "org.freedesktop.DBus.ObjectManager"
 DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
+
+DBusStrList = Annotated[list[str], DBusSignature("as")]
+DBusManagedObjects = Annotated[
+    dict[str, dict[str, dict[str, Variant]]], DBusSignature("a{oa{sa{sv}}}")
+]
 
 
 @dataclass(frozen=True)
@@ -154,198 +174,184 @@ def encode_gatt_level_status(state: BatteryState) -> bytes:
     return bytes([0x02, ps & 0xFF, (ps >> 8) & 0xFF, pct])
 
 
-def _dbus_byte_array(raw: bytes, *, variant_level: int = 0) -> dbus.Array:
-    return dbus.Array(
-        [dbus.Byte(b) for b in raw], signature="y", variant_level=variant_level
-    )
+async def _default_system_bus() -> MessageBus:
+    return await MessageBus(bus_type=BusType.SYSTEM).connect()
 
 
-class _GattBatteryService(dbus.service.Object):
+class _GattBatteryService(ServiceInterface):
     """BlueZ org.bluez.GattService1 for Battery Service (0x180F)."""
 
-    def __init__(self, bus: dbus.Bus, path: str = GATT_SVC_PATH) -> None:
-        super().__init__(bus, path)
+    def __init__(self, path: str = GATT_SVC_PATH) -> None:
+        super().__init__(GATT_SERVICE_IFACE)
         self.path = path
 
-    def get_properties(self) -> dbus.Dictionary:
-        return dbus.Dictionary(
-            {
-                "UUID": dbus.String(GATT_BAS_UUID, variant_level=1),
-                "Primary": dbus.Boolean(True, variant_level=1),
-            },
-            signature="sv",
-        )
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> DBusStr:
+        return GATT_BAS_UUID
 
-    @dbus.service.method(DBUS_PROP_IFACE, in_signature="ss", out_signature="v")
-    def Get(self, interface_name: str, property_name: str) -> object:
-        props = self.GetAll(interface_name)
-        if property_name not in props:
-            raise dbus.exceptions.DBusException(
-                f"Unknown property {property_name}",
-                name="org.freedesktop.DBus.Error.InvalidArgs",
-            )
-        return props[property_name]
+    @dbus_property(access=PropertyAccess.READ)
+    def Primary(self) -> DBusBool:
+        return True
 
-    @dbus.service.method(DBUS_PROP_IFACE, in_signature="s", out_signature="a{sv}")
-    def GetAll(self, interface_name: str) -> dbus.Dictionary:
-        if interface_name != GATT_SERVICE_IFACE:
-            raise dbus.exceptions.DBusException(
-                f"Unknown interface {interface_name}",
-                name="org.freedesktop.DBus.Error.InvalidArgs",
-            )
-        return self.get_properties()
+    def get_properties(self) -> dict[str, Variant]:
+        return {
+            "UUID": Variant("s", GATT_BAS_UUID),
+            "Primary": Variant("b", True),
+        }
 
 
-class _GattBatteryCharacteristic(dbus.service.Object):
+class _GattBatteryCharacteristic(ServiceInterface):
     """BlueZ org.bluez.GattCharacteristic1 supporting read and notify."""
 
     def __init__(
         self,
-        bus: dbus.Bus,
         path: str,
         uuid: str,
         service_path: str,
         value_getter: Callable[[bool], bytes],
     ) -> None:
-        super().__init__(bus, path)
+        super().__init__(GATT_CHRC_IFACE)
         self.path = path
         self.uuid = uuid
         self.service_path = service_path
         self._value_getter = value_getter
         self.notifying = False
 
-    def get_properties(self, *, refresh: bool = False) -> dbus.Dictionary:
-        return dbus.Dictionary(
-            {
-                "UUID": dbus.String(self.uuid, variant_level=1),
-                "Service": dbus.ObjectPath(self.service_path, variant_level=1),
-                "Flags": dbus.Array(
-                    [dbus.String("read"), dbus.String("notify")],
-                    signature="s",
-                    variant_level=1,
-                ),
-                "Value": _dbus_byte_array(
-                    self._value_getter(refresh), variant_level=1
-                ),
-            },
-            signature="sv",
-        )
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> DBusStr:
+        return self.uuid
 
-    @dbus.service.method(DBUS_PROP_IFACE, in_signature="ss", out_signature="v")
-    def Get(self, interface_name: str, property_name: str) -> object:
-        props = self.GetAll(interface_name)
-        if property_name not in props:
-            raise dbus.exceptions.DBusException(
-                f"Unknown property {property_name}",
-                name="org.freedesktop.DBus.Error.InvalidArgs",
-            )
-        return props[property_name]
+    @dbus_property(access=PropertyAccess.READ)
+    def Service(self) -> DBusObjectPath:
+        return self.service_path
 
-    @dbus.service.method(DBUS_PROP_IFACE, in_signature="s", out_signature="a{sv}")
-    def GetAll(self, interface_name: str) -> dbus.Dictionary:
-        if interface_name != GATT_CHRC_IFACE:
-            raise dbus.exceptions.DBusException(
-                f"Unknown interface {interface_name}",
-                name="org.freedesktop.DBus.Error.InvalidArgs",
-            )
-        return self.get_properties(refresh=True)
+    @dbus_property(access=PropertyAccess.READ)
+    def Flags(self) -> DBusStrList:
+        return ["read", "notify"]
 
-    @dbus.service.method(GATT_CHRC_IFACE, in_signature="a{sv}", out_signature="ay")
-    def ReadValue(self, _options: dict) -> dbus.Array:
-        return _dbus_byte_array(self._value_getter(True))
+    @dbus_property(access=PropertyAccess.READ)
+    def Value(self) -> DBusBytes:
+        return self._value_getter(True)
 
-    @dbus.service.method(GATT_CHRC_IFACE, in_signature="", out_signature="")
-    def StartNotify(self) -> None:
+    def get_properties(self, *, refresh: bool = False) -> dict[str, Variant]:
+        return {
+            "UUID": Variant("s", self.uuid),
+            "Service": Variant("o", self.service_path),
+            "Flags": Variant("as", ["read", "notify"]),
+            "Value": Variant("ay", self._value_getter(refresh)),
+        }
+
+    @dbus_method()
+    def ReadValue(self, _options: DBusDict) -> DBusBytes:
+        return self._value_getter(True)
+
+    @dbus_method()
+    def StartNotify(self):
         self.notifying = True
 
-    @dbus.service.method(GATT_CHRC_IFACE, in_signature="", out_signature="")
-    def StopNotify(self) -> None:
+    @dbus_method()
+    def StopNotify(self):
         self.notifying = False
-
-    @dbus.service.signal(DBUS_PROP_IFACE, signature="sa{sv}as")
-    def PropertiesChanged(
-        self,
-        interface_name: str,
-        changed_properties: dict,
-        invalidated_properties: list,
-    ) -> None:
-        pass
 
     def notify_value_changed(self) -> None:
         if not self.notifying:
             return
-        self.PropertiesChanged(
-            GATT_CHRC_IFACE,
-            dbus.Dictionary(
-                {"Value": _dbus_byte_array(self._value_getter(False), variant_level=1)},
-                signature="sv",
-            ),
-            dbus.Array([], signature="s"),
-        )
+        self.emit_properties_changed({"Value": self._value_getter(False)})
 
 
-class _GattBatteryApplication(dbus.service.Object):
+class _GattBatteryApplication(ServiceInterface):
     """D-Bus ObjectManager root exporting Battery Service and its characteristics."""
 
     def __init__(
         self,
-        bus: dbus.Bus,
         service: _GattBatteryService,
         characteristics: list[_GattBatteryCharacteristic],
-        refresh_cb: Callable[[], None],
+        refresh_cb: Callable[[], Any],
         path: str = GATT_APP_PATH,
     ) -> None:
-        super().__init__(bus, path)
+        super().__init__(DBUS_OM_IFACE)
         self.path = path
         self.service = service
         self.characteristics = characteristics
         self._refresh_cb = refresh_cb
 
-    @dbus.service.method(DBUS_OM_IFACE, in_signature="", out_signature="a{oa{sa{sv}}}")
-    def GetManagedObjects(self) -> dbus.Dictionary:
+    @dbus_method()
+    def GetManagedObjects(self) -> DBusManagedObjects:
         self._refresh_cb()
-        managed: dict[dbus.ObjectPath, dbus.Dictionary] = {
-            dbus.ObjectPath(self.service.path): dbus.Dictionary(
-                {GATT_SERVICE_IFACE: self.service.get_properties()},
-                signature="sa{sv}",
-            )
+        managed: dict[str, dict[str, dict[str, Variant]]] = {
+            self.service.path: {GATT_SERVICE_IFACE: self.service.get_properties()}
         }
         for chrc in self.characteristics:
-            managed[dbus.ObjectPath(chrc.path)] = dbus.Dictionary(
-                {GATT_CHRC_IFACE: chrc.get_properties(refresh=False)},
-                signature="sa{sv}",
-            )
-        return dbus.Dictionary(managed, signature="oa{sa{sv}}")
+            managed[chrc.path] = {GATT_CHRC_IFACE: chrc.get_properties(refresh=False)}
+        return managed
 
 
+@with_worker
 class BatteryMonitorAgent:
     """Monitors Linux power_supply state for nokia-ui and BlueZ GATT (0x180F)."""
 
     def __init__(
         self,
-        out_queue: queue.SimpleQueue[tuple[str, object]],
+        out_queue: queue.SimpleQueue[tuple[str, object]] | None = None,
         *,
         power_supply_dir: str = POWER_SUPPLY_DIR,
         poll_interval_sec: int = DEFAULT_POLL_INTERVAL_SEC,
         enable_gatt: bool = True,
-        bus_factory: Callable[[], dbus.Bus] = dbus.SystemBus,
+        bus_factory: Callable[[], Awaitable[MessageBus]] | None = None,
     ) -> None:
         self.out_queue = out_queue
         self._power_supply_dir = power_supply_dir
         self._poll_interval_sec = poll_interval_sec
         self._enable_gatt = enable_gatt
-        self._bus_factory = bus_factory
+        self._bus_factory = bus_factory or _default_system_bus
 
         self._lock = threading.Lock()
-        self.state: BatteryState | None = None
+        self.battery_state: BatteryState | None = None
 
-        self.bus: dbus.Bus | None = None
+        self.bus: MessageBus | None = None
         self._gatt_app: _GattBatteryApplication | None = None
         self._gatt_service: _GattBatteryService | None = None
         self._gatt_chars: list[_GattBatteryCharacteristic] = []
         self._gatt_registered = False
         self._gatt_registering = False
         self._uevent_sock: socket.socket | None = None
+        self._poll_task: asyncio.Task[Any] | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._worker_ready = False
+
+        self.started.connect(self, self._on_started)
+        self.stopped.connect(self, self._on_stopped)
+        self._notify_gatt.connect(
+            self, self._on_notify_gatt, conn_type=NxConnectionType.QUEUED_CONNECTION
+        )
+
+        if self.out_queue is not None:
+            q = self.out_queue
+            self.battery_state_changed.connect(
+                lambda state: q.put(("BatteryState", state))
+            )
+
+    @signal
+    def battery_state_changed(self, state: BatteryState):
+        """Emitted when battery percentage or charging state changes."""
+
+    @signal
+    def _notify_gatt(self):
+        """Internal signal queued onto the worker loop to emit GATT notifications."""
+
+    def _spawn_task(self, coro: Awaitable[Any]) -> None:
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._tasks.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                _LOGGER.warning("BatteryMonitorAgent background task failed: %s", exc)
+
+        task.add_done_callback(_done)
 
     def _state_for_gatt(self, refresh: bool = False) -> BatteryState:
         if refresh:
@@ -353,8 +359,8 @@ class BatteryMonitorAgent:
             if fresh is not None:
                 return fresh
         with self._lock:
-            if self.state is not None:
-                return self.state
+            if self.battery_state is not None:
+                return self.battery_state
         fresh = self.poll_once()
         if fresh is not None:
             return fresh
@@ -367,34 +373,87 @@ class BatteryMonitorAgent:
             return None
 
         with self._lock:
-            changed = new_state != self.state
-            self.state = new_state
+            changed = new_state != self.battery_state
+            self.battery_state = new_state
 
         if changed or force_emit:
-            self.out_queue.put(("BatteryState", new_state))
-            if changed and self._gatt_chars:
-                GLib.idle_add(self._emit_gatt_notifications)
+            self.battery_state_changed.emit(new_state)
+            if changed and self._gatt_chars and self._worker_ready:
+                self._notify_gatt.emit()
 
         return new_state
 
-    def start(self) -> None:
+    @slot
+    async def _on_started(self) -> None:
+        self._worker_ready = True
         self.poll_once(force_emit=True)
-        dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-        dbus.mainloop.glib.threads_init()
-        GLib.idle_add(self._setup)
-        ensure_glib_mainloop()
-
-    def _setup(self) -> bool:
         if self._poll_interval_sec > 0:
-            GLib.timeout_add_seconds(self._poll_interval_sec, self._on_poll_tick)
+            self._poll_task = asyncio.create_task(self._poll_loop())
         self._setup_uevent_watch()
         if self._enable_gatt:
-            self._setup_gatt()
-        return False
+            await self._setup_gatt()
 
-    def _on_poll_tick(self) -> bool:
-        self.poll_once()
-        return True
+    @slot
+    async def _on_stopped(self) -> None:
+        self._worker_ready = False
+
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
+            self._poll_task = None
+
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+        if self._uevent_sock is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                loop.remove_reader(self._uevent_sock.fileno())
+            except Exception:
+                pass
+            try:
+                self._uevent_sock.close()
+            except OSError:
+                pass
+            self._uevent_sock = None
+
+        if self.bus is not None:
+            try:
+                self.bus.remove_message_handler(self._on_dbus_message)
+            except Exception:
+                pass
+            for obj in (self._gatt_app, self._gatt_service, *self._gatt_chars):
+                if obj is not None:
+                    try:
+                        self.bus.unexport(obj.path, obj)
+                    except Exception:
+                        pass
+            try:
+                self.bus.disconnect()
+            except Exception:
+                pass
+            self.bus = None
+
+        self._gatt_app = None
+        self._gatt_service = None
+        self._gatt_chars = []
+        self._gatt_registered = False
+        self._gatt_registering = False
+
+    @slot
+    def _on_notify_gatt(self) -> None:
+        self._emit_gatt_notifications()
+
+    async def _poll_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._poll_interval_sec)
+            self.poll_once()
 
     def _setup_uevent_watch(self) -> None:
         try:
@@ -406,13 +465,12 @@ class BatteryMonitorAgent:
         except OSError:
             return
         self._uevent_sock = sock
-        GLib.io_add_watch(
-            sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, self._on_uevent_readable
-        )
+        loop = asyncio.get_running_loop()
+        loop.add_reader(sock.fileno(), self._on_uevent_readable)
 
-    def _on_uevent_readable(self, _fd: int, _cond: int) -> bool:
+    def _on_uevent_readable(self) -> None:
         if self._uevent_sock is None:
-            return False
+            return
         relevant = False
         while True:
             try:
@@ -425,32 +483,46 @@ class BatteryMonitorAgent:
                 relevant = True
         if relevant:
             self.poll_once()
-        return True
 
-    def _setup_gatt(self) -> None:
+    async def _add_match(self, rule: str) -> None:
+        if self.bus is None:
+            return
         try:
-            self.bus = self._bus_factory()
-        except dbus.exceptions.DBusException:
+            await self.bus.call(
+                Message(
+                    destination=DBUS_IFACE,
+                    path="/org/freedesktop/DBus",
+                    interface=DBUS_IFACE,
+                    member="AddMatch",
+                    signature="s",
+                    body=[rule],
+                )
+            )
+        except (DBusError, OSError) as exc:
+            _LOGGER.warning("Failed to add D-Bus match rule %s: %s", rule, exc)
+
+    async def _setup_gatt(self) -> None:
+        try:
+            self.bus = await self._bus_factory()
+        except (DBusError, OSError) as exc:
+            _LOGGER.warning("Failed to connect to system D-Bus for GATT: %s", exc)
             return
 
-        self._gatt_service = _GattBatteryService(self.bus, GATT_SVC_PATH)
+        self._gatt_service = _GattBatteryService(GATT_SVC_PATH)
         self._gatt_chars = [
             _GattBatteryCharacteristic(
-                self.bus,
                 GATT_CHAR_LEVEL_PATH,
                 GATT_CHAR_LEVEL_UUID,
                 GATT_SVC_PATH,
                 lambda r: encode_gatt_battery_level(self._state_for_gatt(r)),
             ),
             _GattBatteryCharacteristic(
-                self.bus,
                 GATT_CHAR_POWER_PATH,
                 GATT_CHAR_POWER_UUID,
                 GATT_SVC_PATH,
                 lambda r: encode_gatt_power_state(self._state_for_gatt(r)),
             ),
             _GattBatteryCharacteristic(
-                self.bus,
                 GATT_CHAR_STATUS_PATH,
                 GATT_CHAR_STATUS_UUID,
                 GATT_SVC_PATH,
@@ -458,81 +530,117 @@ class BatteryMonitorAgent:
             ),
         ]
         self._gatt_app = _GattBatteryApplication(
-            self.bus,
             self._gatt_service,
             self._gatt_chars,
             lambda: self.poll_once(),
             GATT_APP_PATH,
         )
 
-        self.bus.add_signal_receiver(
-            self._on_name_owner_changed,
-            signal_name="NameOwnerChanged",
-            dbus_interface="org.freedesktop.DBus",
-            arg0="org.bluez",
+        self.bus.export(self._gatt_service.path, self._gatt_service)
+        for chrc in self._gatt_chars:
+            self.bus.export(chrc.path, chrc)
+        self.bus.export(self._gatt_app.path, self._gatt_app)
+
+        self.bus.add_message_handler(self._on_dbus_message)
+
+        await self._add_match(
+            "type='signal',sender='org.freedesktop.DBus',"
+            "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'"
         )
-        self.bus.add_signal_receiver(
-            self._on_interfaces_added,
-            signal_name="InterfacesAdded",
-            dbus_interface=DBUS_OM_IFACE,
-            bus_name="org.bluez",
+        await self._add_match(
+            "type='signal',sender='org.bluez',"
+            "interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'"
         )
-        self.bus.add_signal_receiver(
-            self._on_interfaces_removed,
-            signal_name="InterfacesRemoved",
-            dbus_interface=DBUS_OM_IFACE,
-            bus_name="org.bluez",
+        await self._add_match(
+            "type='signal',sender='org.bluez',"
+            "interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'"
         )
 
-        self._register_gatt_application()
+        await self._register_gatt_application()
 
-    def _emit_gatt_notifications(self) -> bool:
+    def _on_dbus_message(self, msg: Message) -> bool:
+        if msg.message_type != MessageType.SIGNAL:
+            return False
+
+        iface = msg.interface
+        member = msg.member
+        body = msg.body or []
+
+        if (
+            iface == DBUS_IFACE
+            and member == "NameOwnerChanged"
+            and len(body) >= 3
+            and str(body[0]) == BLUEZ_BUS_NAME
+        ):
+            self._spawn_task(
+                self._on_name_owner_changed(str(body[0]), str(body[1]), str(body[2]))
+            )
+        elif (
+            iface == DBUS_OM_IFACE
+            and member == "InterfacesAdded"
+            and len(body) >= 2
+        ):
+            self._spawn_task(self._on_interfaces_added(str(body[0]), body[1]))
+        elif (
+            iface == DBUS_OM_IFACE
+            and member == "InterfacesRemoved"
+            and len(body) >= 2
+        ):
+            self._spawn_task(self._on_interfaces_removed(str(body[0]), body[1]))
+
+        return False
+
+    def _emit_gatt_notifications(self) -> None:
         for chrc in self._gatt_chars:
             try:
                 chrc.notify_value_changed()
-            except dbus.exceptions.DBusException:
+            except (DBusError, OSError):
                 pass
-        return False
 
-    def _register_gatt_application(self, adapter_path: str = "/org/bluez/hci0") -> None:
+    async def _register_gatt_application(
+        self, adapter_path: str = BLUEZ_ADAPTER_PATH
+    ) -> None:
         if self.bus is None or self._gatt_registered or self._gatt_registering:
             return
+        self._gatt_registering = True
         try:
-            obj = self.bus.get_object("org.bluez", adapter_path)
-            mgr = dbus.Interface(obj, GATT_MANAGER_IFACE)
-            self._gatt_registering = True
-            mgr.RegisterApplication(
-                dbus.ObjectPath(GATT_APP_PATH),
-                dbus.Dictionary({}, signature="sv"),
-                reply_handler=self._on_gatt_registered,
-                error_handler=self._on_gatt_register_error,
+            reply = await self.bus.call(
+                Message(
+                    destination=BLUEZ_BUS_NAME,
+                    path=adapter_path,
+                    interface=GATT_MANAGER_IFACE,
+                    member="RegisterApplication",
+                    signature="oa{sv}",
+                    body=[GATT_APP_PATH, {}],
+                )
             )
-        except dbus.exceptions.DBusException:
+            if reply is not None and reply.message_type == MessageType.METHOD_RETURN:
+                self._gatt_registered = True
+            elif (
+                reply is not None
+                and reply.message_type == MessageType.ERROR
+                and reply.error_name == "org.bluez.Error.AlreadyExists"
+            ):
+                self._gatt_registered = True
+        except (DBusError, OSError) as exc:
+            _LOGGER.warning("GATT RegisterApplication error: %s", exc)
+        finally:
             self._gatt_registering = False
 
-    def _on_gatt_registered(self) -> None:
+    async def _on_name_owner_changed(
+        self, _name: str, _old: str, new_owner: str
+    ) -> None:
+        self._gatt_registered = False
         self._gatt_registering = False
-        self._gatt_registered = True
-
-    def _on_gatt_register_error(self, err: dbus.exceptions.DBusException) -> None:
-        self._gatt_registering = False
-        if err.get_dbus_name() == "org.bluez.Error.AlreadyExists":
-            self._gatt_registered = True
-
-    def _on_name_owner_changed(self, _name: str, _old: str, new_owner: str) -> None:
         if new_owner:
-            self._gatt_registered = False
-            self._gatt_registering = False
-            self._register_gatt_application()
-        else:
-            self._gatt_registered = False
-            self._gatt_registering = False
+            await self._register_gatt_application()
 
-    def _on_interfaces_added(self, obj_path: str, ifaces: dict) -> None:
+    async def _on_interfaces_added(self, obj_path: str, ifaces: dict[str, Any]) -> None:
         if GATT_MANAGER_IFACE in ifaces and not self._gatt_registered:
-            self._register_gatt_application(str(obj_path))
+            await self._register_gatt_application(str(obj_path))
 
-    def _on_interfaces_removed(self, obj_path: str, ifaces: list) -> None:
-        if str(obj_path) == "/org/bluez/hci0" and GATT_MANAGER_IFACE in ifaces:
+    async def _on_interfaces_removed(self, obj_path: str, ifaces: list[Any]) -> None:
+        if str(obj_path) == BLUEZ_ADAPTER_PATH and GATT_MANAGER_IFACE in ifaces:
             self._gatt_registered = False
             self._gatt_registering = False
+
