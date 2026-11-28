@@ -1,0 +1,1 @@
+Unless explicitly stated otherwise, assume all python-related prompts and research concern the `nokia-ui` module and its dependencies.
