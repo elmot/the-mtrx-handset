@@ -36,3 +36,4 @@ if [ "$HAS_PASSWORD" -eq 1 ]; then
 else
     pmbootstrap install
 fi
+pmbootstrap shutdown
