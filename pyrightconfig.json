@@ -1,0 +1,14 @@
+{
+  "include": [
+    "pmaports/main/nokia-ui"
+  ],
+  "extraPaths": [
+    "pmaports/main/nokia-ui"
+  ],
+  "stubPath": "typings",
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.12",
+  "pythonPlatform": "Linux",
+  "typeCheckingMode": "standard"
+}
