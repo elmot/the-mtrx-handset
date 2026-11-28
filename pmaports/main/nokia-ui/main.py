@@ -809,6 +809,7 @@ class NokiaUi:
                 timedelta(milliseconds=500),
                 self._retry_initial_status,
             )
+        self.battery.poll_once(force_emit=True)
         self.battery.start()
         self.bluez.start()
         threading.Thread(target=self._dbus_listener, daemon=True).start()
@@ -816,7 +817,14 @@ class NokiaUi:
             slint.TimerMode.Repeated, timedelta(milliseconds=50), self._drain_events
         )
         self._drain_events()
-        self.win.run()
+        try:
+            self.win.run()
+        finally:
+            for worker in (self.battery, self.bluez):
+                try:
+                    worker.stop(wait=True, timeout=2.0)
+                except RuntimeError:
+                    pass
 
 
 if __name__ == "__main__":

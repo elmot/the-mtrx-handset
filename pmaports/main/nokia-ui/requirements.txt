@@ -1,0 +1,2 @@
+dbus-fast==5.2.0
+pynnex==1.1.5
