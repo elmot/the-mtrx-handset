@@ -83,7 +83,7 @@ After a 3 s timeout, the next command is sent. If the old `OK` then arrives, it 
 
 Also, if `AT+BRSF` gets `ERROR`, nothing retries or disconnects, so the link stays half-open forever.
 
-### 🟠 2.2 Call state for outgoing calls is incomplete
+### 🟠 *FIXED:* 2.2 Call state for outgoing calls is incomplete
 [apply_indicator](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L280-L305)
 
 - `callsetup` 2 or 3 (outgoing/alerting) going to 0 without the call being answered fires no `"ended"` hook and emits no signal.
@@ -91,10 +91,10 @@ Also, if `AT+BRSF` gets `ERROR`, nothing retries or disconnects, so the link sta
 - `callheld` is stored but never surfaced.
 - [`close_rfcomm`](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L429-L451) clears an active call without running the `"ended"` hook.
 
-### 🟠 2.3 Volume values are never range-checked
+### 🟠 *FIXED:* 2.3 Volume values are never range-checked
 [+VGS/+VGM](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L357-L362), [ctl vgs/vgm](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L803-L816), [alsa_bridge_set_vgs](file:///d:/projects/the-mtrx-handset/pmaports/main/alsa_bridge.c#L1042-L1060)
 
-`atoi()` values (including negative or huge ones) are stored as they are. The mixer mapping clamps them, but `status` and `AudioState` report the raw value. Worse, the control-socket path sends `AT+VGS=-5` or `AT+VGS=999` to the AG, which breaks the HFP spec. Clamp to 0..15 in the setters, and reject bad input in `handle_ctl_cmd` with `ERR`.
+Incoming HFP volume values and bridge configuration are clamped to 0..15, so `status` and `AudioState` report normalized values. The control socket rejects malformed input with `ERR` and sends the clamped value to the AG. ALSA volume maps 0 to 0, 1 to 15, and 2..15 linearly up to 124.
 
 ### 🟡 2.4 Smaller protocol issues
 - **`parse_cind_map` only works by coincidence** ([L260-L275](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L260-L275)). Each *inner* `(0,1)` ends up grabbing the *next* indicator's name. That holds for the standard format but is fragile. Scanning for quoted names (`"…"`) in order, without looking for `(`, would be simpler and correct.
@@ -110,7 +110,7 @@ Also, if `AT+BRSF` gets `ERROR`, nothing retries or disconnects, so the link sta
 
 ## 3. Real-time audio bridge (`alsa_bridge.c`)
 
-### 🔴 3.1 The uplink has no clock-drift compensation
+### 🔴 *FIXED:* 3.1 The uplink has no clock-drift compensation
 [uplink_worker](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/alsa_bridge.c#L762-L831)
 
 The downlink fixes MI2S↔SCO drift with `drift_adjust()`. The uplink (TERT_MI2S capture → INT_BT_SCO playback) crosses the same two unlocked clock domains with no correction. Over a long call, `play_sco` either:
@@ -119,19 +119,19 @@ The downlink fixes MI2S↔SCO drift with `drift_adjust()`. The uplink (TERT_MI2S
 
 **Fix:** Apply the same fill tracking and `drift_adjust()` to `play_sco`.
 
-### 🟠 3.2 Only the downlink thread is real-time
+### 🟠 *FIXED:* 3.2 Only the downlink thread is real-time
 [set_thread_rt L646](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/alsa_bridge.c#L646)
 
 `uplink_worker` never calls `set_thread_rt()`, even though it does the heavier work (NLMS + Speex AEC + preprocess). Under CPU load, the uplink will xrun first. Also, `SCHED_FIFO` fails for uid 10000 unless `RLIMIT_RTPRIO` is raised. Consider `rtkit` or `rc_ulimit="-r 20"` in the initd.
 
-### 🟠 3.3 The AEC reference isn't aligned with the mic
+### 🟠 *FIXED:* 3.3 The AEC reference isn't aligned with the mic
 [ref_ring_push/pop](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/alsa_bridge.c#L586-L614), [L676](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/alsa_bridge.c#L676), [L804-L807](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/alsa_bridge.c#L804-L807)
 
 - The 4-slot ring is pushed at the downlink rate and popped at the uplink rate. Because of drift it periodically overflows (the oldest frame is dropped, so the delay jumps by 20 ms) or empties (an all-zero reference). Either way the echo canceller has to reconverge.
 - The reference is pushed when it is *written*, about 60 ms plus DSP latency before it is actually *played*. The 100 ms tail probably covers this, but it wastes filter length.
 - **Fix:** Use `speex_echo_playback()` in the downlink and `speex_echo_capture()` in the uplink. Speex's internal buffering is designed for exactly this two-thread case. The calls must be serialised, which you can do with the existing `aec_lock`.
 
-### 🟠 3.4 Dual-mic NLMS runs *before* the AEC
+### 🟠 *FIXED:* 3.4 Dual-mic NLMS runs *before* the AEC
 [L788-L807](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/alsa_bridge.c#L788-L807)
 
 The NLMS output is a time-varying filter, so the echo path the AEC sees keeps changing whenever NLMS adapts, and the AEC keeps re-converging. A more robust order is AEC on the primary mic first, then noise reduction. Alternatively, freeze NLMS adaptation whenever the far end is active (the downlink peak is above a threshold).

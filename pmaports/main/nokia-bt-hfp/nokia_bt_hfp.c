@@ -2,6 +2,7 @@
 #include "alsa_bridge.h"
 
 #include <errno.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
@@ -143,6 +144,31 @@ static int lookup_name(const char *const *tbl, size_t n, const char *s)
 			return (int)i;
 	}
 	return -1;
+}
+
+static bool parse_hfp_volume(const char *text, int *volume)
+{
+	char *end;
+	long value;
+
+	errno = 0;
+	value = strtol(text, &end, 10);
+	if (end == text)
+		return false;
+	while (isspace((unsigned char)*end))
+		end++;
+	if (*end)
+		return false;
+
+	if (errno == ERANGE)
+		*volume = value < 0 ? 0 : 15;
+	else if (value < 0)
+		*volume = 0;
+	else if (value > 15)
+		*volume = 15;
+	else
+		*volume = (int)value;
+	return true;
 }
 
 static int get_ctl_sock_path(char *out, size_t sz)
@@ -383,11 +409,17 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 			emit_hfp_state(app);
 		}
 	} else if (strncmp(line, "+VGS:", 5) == 0) {
-		alsa_bridge_set_vgs(app->bridge, atoi(line + 5));
-		emit_audio_state(app);
+		int volume;
+		if (parse_hfp_volume(line + 5, &volume)) {
+			alsa_bridge_set_vgs(app->bridge, volume);
+			emit_audio_state(app);
+		}
 	} else if (strncmp(line, "+VGM:", 5) == 0) {
-		alsa_bridge_set_vgm(app->bridge, atoi(line + 5));
-		emit_audio_state(app);
+		int volume;
+		if (parse_hfp_volume(line + 5, &volume)) {
+			alsa_bridge_set_vgm(app->bridge, volume);
+			emit_audio_state(app);
+		}
 	} else if (strcmp(line, "RING") == 0) {
 		if (app->val_call == HFP_CALL_IDLE &&
 		    app->val_callsetup == HFP_CALLSETUP_IDLE)
@@ -868,7 +900,11 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 		snprintf(reply, reply_sz, "OK %s\n", m ? "muted" : "unmuted");
 	} else if ((strcmp(cmd, "vgs") == 0 || strcmp(cmd, "vgm") == 0) && arg) {
 		bool is_vgs = (cmd[2] == 's');
-		int v = atoi(arg);
+		int v;
+		if (!parse_hfp_volume(arg, &v)) {
+			snprintf(reply, reply_sz, "ERR invalid volume\n");
+			return;
+		}
 		if (is_vgs)
 			alsa_bridge_set_vgs(app->bridge, v);
 		else
