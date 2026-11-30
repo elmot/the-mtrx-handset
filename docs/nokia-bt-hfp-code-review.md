@@ -8,7 +8,7 @@ Severity: 🔴 High · 🟠 Medium · 🟡 Low / nit
 
 ---
 
-## 1. Security and trust boundaries
+## 1. *FIXED:* Security and trust boundaries
 
 ### 🔴 1.1 Any SCO connection is accepted and gets the microphone
 [on_sco_accept / attach_sco_fd](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L520-L555)
@@ -75,6 +75,7 @@ Each connection can block the GLib loop for up to 200 ms (`SO_RCVTIMEO`). A clie
 
 ## 2. HFP / AT protocol logic
 
+__TO BE DECIDED!__
 ### 🟠 2.1 A late `OK` desynchronises the AT queue
 [on_at_timeout](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L191-L202), [final-result handling](file:///d:/projects/the-mtrx-handset/pmaports/main/nokia-bt-hfp/nokia_bt_hfp.c#L367-L401)
 
