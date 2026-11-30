@@ -631,6 +631,12 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 		const gchar *dev = NULL;
 		g_variant_get(parameters, "(&o)", &dev);
 		LOG("[bluez] RequestDisconnection(%s)", dev ? dev : "");
+		if (!dev || strcmp(dev, app->device_path) != 0) {
+			g_dbus_method_invocation_return_error(
+				invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+				"Unknown device");
+			return;
+		}
 		close_rfcomm(app);
 		g_dbus_method_invocation_return_value(invocation, NULL);
 	} else if (strcmp(method_name, "NewConnection") == 0) {
