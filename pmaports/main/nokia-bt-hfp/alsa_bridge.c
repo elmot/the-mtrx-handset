@@ -765,14 +765,20 @@ static void *uplink_worker(void *arg)
 	int16_t mic_stereo[HFP_FRAME_SAMPLES * 2];
 	int16_t pri[HFP_FRAME_SAMPLES], ref_mic[HFP_FRAME_SAMPLES];
 	int16_t mic[HFP_FRAME_SAMPLES], ref[HFP_FRAME_SAMPLES];
-	int16_t proc[HFP_FRAME_SAMPLES];
+	int16_t proc[HFP_FRAME_SAMPLES], out[HFP_FRAME_SAMPLES + 1];
 	unsigned int frames = 0;
 	int16_t mic_peak = 0, out_peak = 0;
+	snd_pcm_uframes_t sco_buf = HFP_BUFFER_SAMPLES;
+	float fill_avg = DRIFT_TARGET_SAMPLES;
+	int adj = 0;
 
 	pcm_write_silence(br, br->play_sco, 1, PLAY_PREFILL_SAMPLES);
+	snd_pcm_get_params(br->play_sco, &sco_buf, NULL);
 
 	while (!br->stop_req) {
 		struct alsa_bridge_cfg cfg;
+		snd_pcm_uframes_t n_out;
+		snd_pcm_sframes_t avail;
 
 		if (pcm_xfer(br, br->cap_mic, mic_stereo, HFP_FRAME_SAMPLES, 2,
 			     false, "ul_cap") < 0)
@@ -817,15 +823,31 @@ static void *uplink_worker(void *arg)
 			if (pk > out_peak)
 				out_peak = pk;
 			if (++frames % 50 == 0) {
-				LOG("[stat] ul_mic_peak=%d ul_out_peak=%d",
-				    mic_peak, out_peak);
+				LOG("[stat] ul_mic_peak=%d ul_out_peak=%d ul_fill=%d ul_adj=%d",
+				    mic_peak, out_peak, (int)fill_avg, adj);
 				mic_peak = out_peak = 0;
 			}
 		}
 
-		if (pcm_xfer(br, br->play_sco, proc, HFP_FRAME_SAMPLES, 1, true,
+		n_out = drift_adjust(proc, out, adj);
+		if (pcm_xfer(br, br->play_sco, out, n_out, 1, true,
 			     "ul_play") < 0)
 			break;
+
+		/* Track queued playback; SCO and MI2S clocks are not locked */
+		avail = snd_pcm_avail(br->play_sco);
+		if (avail >= 0 && (snd_pcm_uframes_t)avail <= sco_buf) {
+			float fill = (float)(sco_buf - (snd_pcm_uframes_t)avail);
+
+			fill_avg += (fill - fill_avg) / 16.0f;
+			if (adj == 0 && fill_avg < DRIFT_LO_SAMPLES)
+				adj = 1;
+			else if (adj == 0 && fill_avg > DRIFT_HI_SAMPLES)
+				adj = -1;
+			else if ((adj > 0 && fill_avg >= DRIFT_TARGET_SAMPLES) ||
+				 (adj < 0 && fill_avg <= DRIFT_TARGET_SAMPLES))
+				adj = 0;
+		}
 	}
 	return NULL;
 }
