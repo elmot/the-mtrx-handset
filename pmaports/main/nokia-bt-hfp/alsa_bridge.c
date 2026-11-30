@@ -774,6 +774,7 @@ static void *uplink_worker(void *arg)
 
 	pcm_write_silence(br, br->play_sco, 1, PLAY_PREFILL_SAMPLES);
 	snd_pcm_get_params(br->play_sco, &sco_buf, NULL);
+	set_thread_rt("uplink", 20);
 
 	while (!br->stop_req) {
 		struct alsa_bridge_cfg cfg;
