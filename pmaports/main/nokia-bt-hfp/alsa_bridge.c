@@ -32,7 +32,6 @@
 #define DRIFT_LO_SAMPLES (DRIFT_TARGET_SAMPLES - HFP_FRAME_SAMPLES)
 #define DRIFT_HI_SAMPLES (DRIFT_TARGET_SAMPLES + HFP_FRAME_SAMPLES * 2)
 #define AEC_TAIL_SAMPLES 800 /* 100 ms acoustic echo tail */
-#define REF_RING_SLOTS 4
 #define NLMS_TAPS 64 /* 8 ms dual-mic ambient path span @ 8 kHz (power of 2) */
 #define VOL_PLACEHOLDER (-1)
 
@@ -80,10 +79,6 @@ struct alsa_bridge {
 
 	SpeexEchoState *echo;
 	SpeexPreprocessState *prep;
-	int16_t ref_ring[REF_RING_SLOTS][HFP_FRAME_SAMPLES];
-	int ref_head;
-	int ref_tail;
-	int ref_count;
 
 	float nlms_w[NLMS_TAPS];
 	float nlms_hist[NLMS_TAPS * 2]; /* mirrored ring for contiguous dot product */
@@ -583,36 +578,6 @@ static snd_pcm_uframes_t drift_adjust(const int16_t *in, int16_t *out, int adj)
 	return HFP_FRAME_SAMPLES;
 }
 
-static void ref_ring_push(struct alsa_bridge *br, const int16_t *frame)
-{
-	pthread_mutex_lock(&br->aec_lock);
-	if (br->ref_count == REF_RING_SLOTS) {
-		br->ref_head = (br->ref_head + 1) % REF_RING_SLOTS;
-		br->ref_count--;
-	}
-	memcpy(br->ref_ring[br->ref_tail], frame,
-	       HFP_FRAME_SAMPLES * sizeof(int16_t));
-	br->ref_tail = (br->ref_tail + 1) % REF_RING_SLOTS;
-	br->ref_count++;
-	pthread_mutex_unlock(&br->aec_lock);
-}
-
-static bool ref_ring_pop(struct alsa_bridge *br, int16_t *out)
-{
-	bool got = false;
-
-	pthread_mutex_lock(&br->aec_lock);
-	if (br->ref_count > 0) {
-		memcpy(out, br->ref_ring[br->ref_head],
-		       HFP_FRAME_SAMPLES * sizeof(int16_t));
-		br->ref_head = (br->ref_head + 1) % REF_RING_SLOTS;
-		br->ref_count--;
-		got = true;
-	}
-	pthread_mutex_unlock(&br->aec_lock);
-	return got;
-}
-
 static int16_t frame_peak(const int16_t *buf, size_t n)
 {
 	int16_t pk = 0;
@@ -673,7 +638,13 @@ static void *downlink_worker(void *arg)
 			     "dl_play") < 0)
 			break;
 
-		ref_ring_push(br, buf);
+		/* Feed the far-end reference to Speex so the uplink can cancel echo
+		 * from the mic. Serialised with speex_echo_capture() via aec_lock;
+		 * Speex's internal buffer aligns playback/capture across the two
+		 * clock domains (tail = AEC_TAIL_SAMPLES). */
+		pthread_mutex_lock(&br->aec_lock);
+		speex_echo_playback(br->echo, buf);
+		pthread_mutex_unlock(&br->aec_lock);
 
 		/* Track queued playback; SCO and MI2S clocks are not locked */
 		avail = snd_pcm_avail(br->play_spk);
@@ -764,7 +735,7 @@ static void *uplink_worker(void *arg)
 	struct alsa_bridge *br = arg;
 	int16_t mic_stereo[HFP_FRAME_SAMPLES * 2];
 	int16_t pri[HFP_FRAME_SAMPLES], ref_mic[HFP_FRAME_SAMPLES];
-	int16_t mic[HFP_FRAME_SAMPLES], ref[HFP_FRAME_SAMPLES];
+	int16_t mic[HFP_FRAME_SAMPLES];
 	int16_t proc[HFP_FRAME_SAMPLES], out[HFP_FRAME_SAMPLES + 1];
 	unsigned int frames = 0;
 	int16_t mic_peak = 0, out_peak = 0;
@@ -809,9 +780,13 @@ static void *uplink_worker(void *arg)
 			memset(proc, 0, sizeof(proc));
 		} else {
 			if (cfg.enable_aec && br->echo) {
-				if (!ref_ring_pop(br, ref))
-					memset(ref, 0, sizeof(ref));
-				speex_echo_cancellation(br->echo, mic, ref, proc);
+				/* Capture mic and cancel echo using the reference fed by the
+				 * downlink via speex_echo_playback(); Speex aligns the two
+				 * internally. Serialised with the downlink's playback via
+				 * aec_lock. */
+				pthread_mutex_lock(&br->aec_lock);
+				speex_echo_capture(br->echo, mic, proc);
+				pthread_mutex_unlock(&br->aec_lock);
 			} else {
 				memcpy(proc, mic, sizeof(proc));
 			}
@@ -934,7 +909,6 @@ int alsa_bridge_start(struct alsa_bridge *br)
 			speex_preprocess_ctl(br->prep, SPEEX_PREPROCESS_SET_ECHO_STATE, br->echo);
 	}
 
-	br->ref_head = br->ref_tail = br->ref_count = 0;
 	memset(br->nlms_w, 0, sizeof(br->nlms_w));
 	memset(br->nlms_hist, 0, sizeof(br->nlms_hist));
 	br->nlms_pos = 0;
