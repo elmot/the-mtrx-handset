@@ -91,13 +91,23 @@ struct alsa_bridge {
 	bool pw_suspended;
 };
 
-static long hfp_vol_to_wcd(int level)
+static int clamp_hfp_volume(int level)
 {
-	if (level <= 0)
+	if (level < 0)
 		return 0;
 	if (level > 15)
-		level = 15;
-	return 69 + level; /* 70..84 (84 = 0 dB) */
+		return 15;
+	return level;
+}
+
+static long hfp_vol_to_wcd(int level)
+{
+	level = clamp_hfp_volume(level);
+	if (level == 0)
+		return 0;
+	if (level == 1)
+		return 15;
+	return 15 + (long)(level - 1) * 109 / 14;
 }
 
 static void set_mixer_ctrl(snd_ctl_t *ctl, const char *name, long val_int,
@@ -215,8 +225,8 @@ static int find_msm8916_devs(struct alsa_devs *out)
 						continue;
 					pid = snd_pcm_info_get_id(pinfo);
 					pname = snd_pcm_info_get_name(pinfo);
-					if ((pid && strstr(pid, want[i].match)) ||
-					    (pname && strstr(pname, want[i].match)))
+					if ((pid && strcmp(pid, want[i].match) == 0) ||
+					    (pname && strcmp(pname, want[i].match) == 0))
 						*(int *)((char *)out + want[i].off) = dev;
 				}
 			}
@@ -227,11 +237,8 @@ static int find_msm8916_devs(struct alsa_devs *out)
 	}
 
 	if (out->card < 0 || out->mm1_play < 0 || out->mm2_cap < 0 ||
-	    out->mm3_play < 0 || out->mm5_cap < 0) {
-		LOG("[alsa] missing msm8916 PCMs (card=%d mm1=%d mm2=%d mm3=%d mm5=%d)",
-		    out->card, out->mm1_play, out->mm2_cap, out->mm3_play, out->mm5_cap);
+	    out->mm3_play < 0 || out->mm5_cap < 0)
 		return -ENODEV;
-	}
 	return 0;
 }
 
@@ -490,7 +497,7 @@ static snd_pcm_sframes_t xrun_recover(struct alsa_bridge *br, snd_pcm_t *pcm,
 	if (err == -EPIPE)
 		return snd_pcm_prepare(pcm);
 	if (err == -ESTRPIPE) {
-		while ((err = snd_pcm_resume(pcm)) == -EAGAIN)
+		while ((err = snd_pcm_resume(pcm)) == -EAGAIN && !br->stop_req)
 			usleep(10000);
 		return err < 0 ? snd_pcm_prepare(pcm) : 0;
 	}
@@ -757,10 +764,17 @@ static void *uplink_worker(void *arg)
 	snd_pcm_uframes_t sco_buf = HFP_BUFFER_SAMPLES;
 	float fill_avg = DRIFT_TARGET_SAMPLES;
 	int adj = 0;
+	bool verbose;
 
 	pcm_write_silence(br, br->play_sco, 1, PLAY_PREFILL_SAMPLES);
 	snd_pcm_get_params(br->play_sco, &sco_buf, NULL);
 	set_thread_rt("uplink", 20);
+
+	/* verbose is set at bridge creation and never changes at runtime, so
+	 * read it once (like the downlink) instead of every frame. */
+	pthread_mutex_lock(&br->cfg_lock);
+	verbose = br->cfg.verbose;
+	pthread_mutex_unlock(&br->cfg_lock);
 
 	while (!br->stop_req) {
 		struct alsa_bridge_cfg cfg;
@@ -778,7 +792,7 @@ static void *uplink_worker(void *arg)
 
 		alsa_bridge_get_cfg(br, &cfg);
 
-		if (cfg.verbose) {
+		if (verbose) {
 			int16_t pk = frame_peak(pri, HFP_FRAME_SAMPLES);
 			if (pk > mic_peak)
 				mic_peak = pk;
@@ -850,6 +864,8 @@ struct alsa_bridge *alsa_bridge_create(const struct alsa_bridge_cfg *cfg)
 		return NULL;
 
 	br->cfg = *cfg;
+	br->cfg.vgs_level = clamp_hfp_volume(br->cfg.vgs_level);
+	br->cfg.vgm_level = clamp_hfp_volume(br->cfg.vgm_level);
 	pthread_mutex_init(&br->cfg_lock, NULL);
 	pthread_mutex_init(&br->aec_lock, NULL);
 
@@ -861,6 +877,9 @@ struct alsa_bridge *alsa_bridge_create(const struct alsa_bridge_cfg *cfg)
 	if (br->devs.card < 0 || br->devs.mm1_play < 0 ||
 	    br->devs.mm2_cap < 0 || br->devs.mm3_play < 0 ||
 	    br->devs.mm5_cap < 0) {
+		LOG("[alsa] missing msm8916 PCMs (card=%d mm1=%d mm2=%d mm3=%d mm5=%d)",
+		    br->devs.card, br->devs.mm1_play, br->devs.mm2_cap,
+		    br->devs.mm3_play, br->devs.mm5_cap);
 		pthread_mutex_destroy(&br->cfg_lock);
 		pthread_mutex_destroy(&br->aec_lock);
 		free(br);
@@ -969,6 +988,10 @@ void alsa_bridge_stop(struct alsa_bridge *br)
 	pcms[1] = &br->play_spk;
 	pcms[2] = &br->cap_mic;
 	pcms[3] = &br->play_sco;
+	/* snd_pcm_drop() from the main thread while the uplink/downlink workers
+	 * share the same PCM handles. Safe with the "hw" plugin, because the
+	 * kernel serialises the ioctls; do not switch to "plughw:" plugin PCMs
+	 * without revisiting this. */
 	for (size_t i = 0; i < ARRAY_SIZE(pcms); i++) {
 		if (*pcms[i])
 			snd_pcm_drop(*pcms[i]);
@@ -1016,7 +1039,8 @@ bool alsa_bridge_failed(const struct alsa_bridge *br)
 	return br && br->failed;
 }
 
-static void refresh_active_mixers(struct alsa_bridge *br)
+static void refresh_active_mixers(struct alsa_bridge *br,
+				  const struct alsa_bridge_cfg *cfg)
 {
 	char ctl_name[32];
 	snd_ctl_t *ctl = NULL;
@@ -1025,8 +1049,11 @@ static void refresh_active_mixers(struct alsa_bridge *br)
 		return;
 	snprintf(ctl_name, sizeof(ctl_name), "hw:%d", br->devs.card);
 	if (snd_ctl_open(&ctl, ctl_name, 0) == 0) {
-		apply_output_mixers(ctl, &br->cfg);
-		apply_mic_mixers(ctl, &br->cfg);
+		/* cfg was copied under cfg_lock by the caller; the mixer ioctls
+		 * run without the lock held, so they don't stall the uplink's
+		 * per-frame cfg read. */
+		apply_output_mixers(ctl, cfg);
+		apply_mic_mixers(ctl, cfg);
 		snd_ctl_close(ctl);
 	}
 }
@@ -1034,14 +1061,16 @@ static void refresh_active_mixers(struct alsa_bridge *br)
 void alsa_bridge_set_output_mode(struct alsa_bridge *br, enum hfp_output_mode mode)
 {
 	bool running;
+	struct alsa_bridge_cfg cfg;
 
 	if (!br)
 		return;
 	pthread_mutex_lock(&br->cfg_lock);
 	br->cfg.output_mode = mode;
 	running = br->running;
-	refresh_active_mixers(br);
+	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
 	pthread_mutex_unlock(&br->cfg_lock);
+	refresh_active_mixers(br, &cfg);
 
 	if (!running)
 		pipewire_set_defaults(mode);
@@ -1049,32 +1078,41 @@ void alsa_bridge_set_output_mode(struct alsa_bridge *br, enum hfp_output_mode mo
 
 void alsa_bridge_set_mic_source(struct alsa_bridge *br, enum hfp_mic_source mic)
 {
+	struct alsa_bridge_cfg cfg;
+
 	if (!br)
 		return;
 	pthread_mutex_lock(&br->cfg_lock);
 	br->cfg.mic_source = mic;
-	refresh_active_mixers(br);
+	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
 	pthread_mutex_unlock(&br->cfg_lock);
+	refresh_active_mixers(br, &cfg);
 }
 
 void alsa_bridge_set_vgs(struct alsa_bridge *br, int vgs)
 {
+	struct alsa_bridge_cfg cfg;
+
 	if (!br)
 		return;
 	pthread_mutex_lock(&br->cfg_lock);
-	br->cfg.vgs_level = vgs;
-	refresh_active_mixers(br);
+	br->cfg.vgs_level = clamp_hfp_volume(vgs);
+	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
 	pthread_mutex_unlock(&br->cfg_lock);
+	refresh_active_mixers(br, &cfg);
 }
 
 void alsa_bridge_set_vgm(struct alsa_bridge *br, int vgm)
 {
+	struct alsa_bridge_cfg cfg;
+
 	if (!br)
 		return;
 	pthread_mutex_lock(&br->cfg_lock);
-	br->cfg.vgm_level = vgm;
-	refresh_active_mixers(br);
+	br->cfg.vgm_level = clamp_hfp_volume(vgm);
+	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
 	pthread_mutex_unlock(&br->cfg_lock);
+	refresh_active_mixers(br, &cfg);
 }
 
 void alsa_bridge_set_mute(struct alsa_bridge *br, bool muted)
