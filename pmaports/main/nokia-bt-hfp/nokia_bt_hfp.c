@@ -128,12 +128,14 @@ static int lookup_name(const char *const *tbl, size_t n, const char *s)
 	return -1;
 }
 
-static void get_ctl_sock_path(char *out, size_t sz)
+static int get_ctl_sock_path(char *out, size_t sz)
 {
 	const char *xdg = getenv("XDG_RUNTIME_DIR");
 
-	snprintf(out, sz, "%s/nokia-bt-hfp.sock",
-		 (xdg && xdg[0]) ? xdg : "/tmp");
+	if (!xdg || !xdg[0])
+		return -1;
+	snprintf(out, sz, "%s/nokia-bt-hfp.sock", xdg);
+	return 0;
 }
 
 static void emit_hfp_state(struct hfp_app *app)
@@ -347,11 +349,17 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 		const char *q1 = strchr(line + 6, '"');
 		const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
 		if (q1 && q2 && q2 > q1 + 1) {
+			const char *src = q1 + 1;
 			size_t n = (size_t)(q2 - q1 - 1);
+			size_t i, j = 0;
 			if (n >= sizeof(app->caller_id))
 				n = sizeof(app->caller_id) - 1;
-			memcpy(app->caller_id, q1 + 1, n);
-			app->caller_id[n] = '\0';
+			for (i = 0; i < n && j < sizeof(app->caller_id) - 1; i++) {
+				char c = src[i];
+				if ((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#')
+					app->caller_id[j++] = c;
+			}
+			app->caller_id[j] = '\0';
 			emit_hfp_state(app);
 		}
 	} else if (strncmp(line, "+VGS:", 5) == 0) {
@@ -532,6 +540,7 @@ static gboolean on_sco_accept(GIOChannel *src, GIOCondition cond, gpointer user_
 	struct hfp_app *app = user_data;
 	struct bt_sockaddr_sco peer;
 	socklen_t plen = sizeof(peer);
+	char peer_str[18];
 	int cfd;
 
 	if (cond & (G_IO_ERR | G_IO_NVAL)) {
@@ -546,9 +555,24 @@ static gboolean on_sco_accept(GIOChannel *src, GIOCondition cond, gpointer user_
 		return G_SOURCE_CONTINUE;
 	}
 
-	LOG("[sco] accepted incoming eSCO from %02X:%02X:%02X:%02X:%02X:%02X (fd=%d)",
-	    peer.sco_bdaddr[5], peer.sco_bdaddr[4], peer.sco_bdaddr[3],
-	    peer.sco_bdaddr[2], peer.sco_bdaddr[1], peer.sco_bdaddr[0], cfd);
+	if (!app->slc_ready || app->rfcomm_fd < 0) {
+		LOG("[sco] rejected SCO from %s: SLC not up", peer_str);
+		close(cfd);
+		return G_SOURCE_CONTINUE;
+	}
+
+	snprintf(peer_str, sizeof(peer_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+		 peer.sco_bdaddr[5], peer.sco_bdaddr[4], peer.sco_bdaddr[3],
+		 peer.sco_bdaddr[2], peer.sco_bdaddr[1], peer.sco_bdaddr[0]);
+
+	if (strcmp(peer_str, app->peer_addr) != 0) {
+		LOG("[sco] rejected SCO from %s (expected %s)", peer_str,
+		    app->peer_addr);
+		close(cfd);
+		return G_SOURCE_CONTINUE;
+	}
+
+	LOG("[sco] accepted incoming eSCO from %s (fd=%d)", peer_str, cfd);
 	/* Keep SCO fd open without writing to avoid btqcomsmd -EILSEQ (-84) */
 	attach_sco_fd(app, cfd);
 	return G_SOURCE_CONTINUE;
@@ -615,6 +639,12 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 		const gchar *dev = NULL;
 		g_variant_get(parameters, "(&o)", &dev);
 		LOG("[bluez] RequestDisconnection(%s)", dev ? dev : "");
+		if (!dev || strcmp(dev, app->device_path) != 0) {
+			g_dbus_method_invocation_return_error(
+				invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+				"Unknown device");
+			return;
+		}
 		close_rfcomm(app);
 		g_dbus_method_invocation_return_value(invocation, NULL);
 	} else if (strcmp(method_name, "NewConnection") == 0) {
@@ -636,10 +666,17 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 				"Missing FD list");
 			return;
 		}
+		if (fd_idx < 0 || fd_idx >= g_unix_fd_list_get_length(fd_list)) {
+			g_dbus_method_invocation_return_error(
+				invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+				"Bad fd index");
+			return;
+		}
 		fd = g_unix_fd_list_get(fd_list, fd_idx, &err);
 		if (fd < 0) {
-			g_dbus_method_invocation_return_gerror(invocation, err);
-			g_error_free(err);
+			g_dbus_method_invocation_return_error(
+				invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+				"Bad fd index");
 			return;
 		}
 
@@ -677,7 +714,7 @@ static void register_bluez_profile(struct hfp_app *app)
 	g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
 	g_variant_builder_add(&b, "{sv}", "Name", g_variant_new_string("Handsfree"));
 	g_variant_builder_add(&b, "{sv}", "AutoConnect", g_variant_new_boolean(TRUE));
-	g_variant_builder_add(&b, "{sv}", "RequireAuthentication", g_variant_new_boolean(FALSE));
+	g_variant_builder_add(&b, "{sv}", "RequireAuthentication", g_variant_new_boolean(TRUE));
 	g_variant_builder_add(&b, "{sv}", "RequireAuthorization", g_variant_new_boolean(FALSE));
 	g_variant_builder_add(&b, "{sv}", "Version", g_variant_new_uint16(0x0107));
 	g_variant_builder_add(&b, "{sv}", "Features", g_variant_new_uint16(0x0017));
@@ -827,7 +864,7 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 static gboolean on_ctl_accept(GIOChannel *src, GIOCondition cond, gpointer user_data)
 {
 	struct hfp_app *app = user_data;
-	struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
 	char buf[256] = { 0 }, reply[512];
 	int cfd;
 	ssize_t n;
@@ -874,7 +911,7 @@ static int setup_ctl_socket(struct hfp_app *app)
 		return -errno;
 	}
 	umask(old_umask);
-	chmod(app->ctl_sock_path, 0666);
+	chmod(app->ctl_sock_path, 0660);
 
 	app->ctl_listen_fd = fd;
 	app->ctl_watch_id =
@@ -1014,6 +1051,9 @@ int main(int argc, char **argv)
 	int ret = 1;
 
 	get_ctl_sock_path(app.ctl_sock_path, sizeof(app.ctl_sock_path));
+	if (app.ctl_sock_path[0] == '\0') {
+		LOG("XDG_RUNTIME_DIR unset, control socket disabled");
+	}
 
 	for (int i = 1; i < argc; i++) {
 		int idx;
