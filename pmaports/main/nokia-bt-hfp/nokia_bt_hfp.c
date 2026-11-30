@@ -65,6 +65,24 @@ static const char profile_xml[] =
 	"  </interface>"
 	"</node>";
 
+enum hfp_call_state {
+	HFP_CALL_IDLE = 0,
+	HFP_CALL_ACTIVE = 1,
+};
+
+enum hfp_callsetup_state {
+	HFP_CALLSETUP_IDLE = 0,
+	HFP_CALLSETUP_INCOMING = 1,
+	HFP_CALLSETUP_DIALING = 2,
+	HFP_CALLSETUP_ALERTING = 3,
+};
+
+enum hfp_callheld_state {
+	HFP_CALLHELD_NONE = 0,
+	HFP_CALLHELD_ACTIVE = 1,
+	HFP_CALLHELD_HELD = 2,
+};
+
 struct cind_map {
 	int call;
 	int callsetup;
@@ -105,10 +123,9 @@ struct hfp_app {
 	unsigned int ag_features;
 	bool slc_ready;
 	struct cind_map cind;
-
-	int val_call;
-	int val_callsetup;
-	int val_callheld;
+	enum hfp_call_state val_call;
+	enum hfp_callsetup_state val_callsetup;
+	enum hfp_callheld_state val_callheld;
 	char caller_id[64];
 
 	int jack_fd;
@@ -144,10 +161,12 @@ static void emit_hfp_state(struct hfp_app *app)
 
 	if (!app->sys_bus)
 		return;
-	if (app->val_call == 1)
+	if (app->val_call == HFP_CALL_ACTIVE)
 		state = "active";
-	else if (app->val_callsetup == 1)
+	else if (app->val_callsetup == HFP_CALLSETUP_INCOMING)
 		state = "incoming";
+	else if (app->val_callsetup >= HFP_CALLSETUP_DIALING)
+		state = "outgoing";
 	g_dbus_connection_emit_signal(
 		app->sys_bus, NULL, PROFILE_OBJ_PATH,
 		"org.nokia.BtHfp", "CallState",
@@ -284,25 +303,26 @@ static void apply_indicator(struct hfp_app *app, int idx, int val)
 	if (idx <= 0)
 		return;
 	if (idx == app->cind.call) {
-		int prev = app->val_call;
-		app->val_call = val;
-		if (val == 1 && prev == 0)
+		enum hfp_call_state prev = app->val_call;
+		app->val_call = (enum hfp_call_state)val;
+		if (val == HFP_CALL_ACTIVE && prev == HFP_CALL_IDLE)
 			run_call_hook(app, "active");
-		else if (val == 0 && prev == 1) {
+		else if (val == HFP_CALL_IDLE && prev == HFP_CALL_ACTIVE) {
 			app->caller_id[0] = '\0';
 			run_call_hook(app, "ended");
 		}
 	} else if (idx == app->cind.callsetup) {
-		int prev = app->val_callsetup;
-		app->val_callsetup = val;
-		if (val == 1 && prev != 1)
+		enum hfp_callsetup_state prev = app->val_callsetup;
+		app->val_callsetup = (enum hfp_callsetup_state)val;
+		if (val == HFP_CALLSETUP_INCOMING && prev != HFP_CALLSETUP_INCOMING)
 			run_call_hook(app, "incoming");
-		else if (val == 0 && prev == 1 && app->val_call == 0) {
+		else if (val == HFP_CALLSETUP_IDLE && prev != HFP_CALLSETUP_IDLE &&
+			 app->val_call == HFP_CALL_IDLE) {
 			app->caller_id[0] = '\0';
 			run_call_hook(app, "ended");
 		}
 	} else if (idx == app->cind.callheld) {
-		app->val_callheld = val;
+		app->val_callheld = (enum hfp_callheld_state)val;
 	}
 }
 
@@ -369,8 +389,9 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 		alsa_bridge_set_vgm(app->bridge, atoi(line + 5));
 		emit_audio_state(app);
 	} else if (strcmp(line, "RING") == 0) {
-		if (app->val_call == 0 && app->val_callsetup == 0)
-			app->val_callsetup = 1;
+		if (app->val_call == HFP_CALL_IDLE &&
+		    app->val_callsetup == HFP_CALLSETUP_IDLE)
+			app->val_callsetup = HFP_CALLSETUP_INCOMING;
 		run_call_hook(app, "ring");
 	} else if (strcmp(line, "OK") == 0 || strcmp(line, "ERROR") == 0 ||
 		   strncmp(line, "+CME ERROR:", 11) == 0) {
@@ -453,7 +474,14 @@ static void close_rfcomm(struct hfp_app *app)
 	app->at_head = app->at_tail = 0;
 	app->at_inflight = false;
 	app->slc_ready = false;
-	app->val_call = app->val_callsetup = app->val_callheld = 0;
+	if (app->val_call == HFP_CALL_ACTIVE ||
+	    app->val_callsetup != HFP_CALLSETUP_IDLE) {
+		app->caller_id[0] = '\0';
+		run_call_hook(app, "ended");
+	}
+	app->val_call = HFP_CALL_IDLE;
+	app->val_callsetup = HFP_CALLSETUP_IDLE;
+	app->val_callheld = HFP_CALLHELD_NONE;
 	app->device_path[0] = app->peer_addr[0] = app->caller_id[0] = '\0';
 	emit_hfp_state(app);
 }
@@ -956,9 +984,10 @@ static gboolean on_jack_io(GIOChannel *src, GIOCondition cond, gpointer user_dat
 			apply_jack_state(app, ev.value != 0);
 		} else if (ev.type == EV_KEY && ev.code == KEY_MEDIA && ev.value == 1) {
 			if (app->rfcomm_fd >= 0) {
-				if (app->val_callsetup == 1)
+				if (app->val_callsetup == HFP_CALLSETUP_INCOMING)
 					queue_at(app, "ATA");
-				else if (app->val_call == 1 || app->val_callsetup > 1)
+				else if (app->val_call == HFP_CALL_ACTIVE ||
+					 app->val_callsetup > HFP_CALLSETUP_INCOMING)
 					queue_at(app, "AT+CHUP");
 			}
 		}
