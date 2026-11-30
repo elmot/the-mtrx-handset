@@ -763,15 +763,8 @@ static void *uplink_worker(void *arg)
 
 		alsa_bridge_get_cfg(br, &cfg);
 
-		if (cfg.mic_source == MIC_AMIC3)
-			memcpy(mic, ref_mic, sizeof(mic));
-		else if (cfg.mic_source == MIC_DUAL)
-			dual_mic_nc_process(br, pri, ref_mic, mic);
-		else
-			memcpy(mic, pri, sizeof(mic));
-
 		if (cfg.verbose) {
-			int16_t pk = frame_peak(mic, HFP_FRAME_SAMPLES);
+			int16_t pk = frame_peak(pri, HFP_FRAME_SAMPLES);
 			if (pk > mic_peak)
 				mic_peak = pk;
 		}
@@ -779,19 +772,26 @@ static void *uplink_worker(void *arg)
 		if (cfg.muted) {
 			memset(proc, 0, sizeof(proc));
 		} else {
+			/* AEC on the primary mic first, before noise reduction: NLMS is
+			 * a time-varying filter, so running it first makes the echo path
+			 * the AEC sees keep changing and forces the AEC to re-converge.
+			 * Noise reduction runs on the echo-cancelled signal instead. */
 			if (cfg.enable_aec && br->echo) {
-				/* Capture mic and cancel echo using the reference fed by the
-				 * downlink via speex_echo_playback(); Speex aligns the two
-				 * internally. Serialised with the downlink's playback via
-				 * aec_lock. */
 				pthread_mutex_lock(&br->aec_lock);
-				speex_echo_capture(br->echo, mic, proc);
+				speex_echo_capture(br->echo, pri, proc);
 				pthread_mutex_unlock(&br->aec_lock);
 			} else {
-				memcpy(proc, mic, sizeof(proc));
+				memcpy(proc, pri, sizeof(proc));
 			}
-			if (cfg.enable_ns && br->prep)
+			if (cfg.enable_ns && br->prep) {
+				if (cfg.mic_source == MIC_DUAL) {
+					/* NLMS on the echo-cancelled primary mic, using the
+					 * secondary mic as the noise reference; mic is scratch. */
+					dual_mic_nc_process(br, proc, ref_mic, mic);
+					memcpy(proc, mic, sizeof(proc));
+				}
 				speex_preprocess_run(br->prep, proc);
+			}
 		}
 
 		if (cfg.verbose) {
