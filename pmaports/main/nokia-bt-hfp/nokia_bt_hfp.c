@@ -128,12 +128,14 @@ static int lookup_name(const char *const *tbl, size_t n, const char *s)
 	return -1;
 }
 
-static void get_ctl_sock_path(char *out, size_t sz)
+static int get_ctl_sock_path(char *out, size_t sz)
 {
 	const char *xdg = getenv("XDG_RUNTIME_DIR");
 
-	snprintf(out, sz, "%s/nokia-bt-hfp.sock",
-		 (xdg && xdg[0]) ? xdg : "/tmp");
+	if (!xdg || !xdg[0])
+		return -1;
+	snprintf(out, sz, "%s/nokia-bt-hfp.sock", xdg);
+	return 0;
 }
 
 static void emit_hfp_state(struct hfp_app *app)
@@ -347,11 +349,17 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 		const char *q1 = strchr(line + 6, '"');
 		const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
 		if (q1 && q2 && q2 > q1 + 1) {
+			const char *src = q1 + 1;
 			size_t n = (size_t)(q2 - q1 - 1);
+			size_t i, j = 0;
 			if (n >= sizeof(app->caller_id))
 				n = sizeof(app->caller_id) - 1;
-			memcpy(app->caller_id, q1 + 1, n);
-			app->caller_id[n] = '\0';
+			for (i = 0; i < n && j < sizeof(app->caller_id) - 1; i++) {
+				char c = src[i];
+				if ((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#')
+					app->caller_id[j++] = c;
+			}
+			app->caller_id[j] = '\0';
 			emit_hfp_state(app);
 		}
 	} else if (strncmp(line, "+VGS:", 5) == 0) {
@@ -856,7 +864,7 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 static gboolean on_ctl_accept(GIOChannel *src, GIOCondition cond, gpointer user_data)
 {
 	struct hfp_app *app = user_data;
-	struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+	struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
 	char buf[256] = { 0 }, reply[512];
 	int cfd;
 	ssize_t n;
@@ -903,7 +911,7 @@ static int setup_ctl_socket(struct hfp_app *app)
 		return -errno;
 	}
 	umask(old_umask);
-	chmod(app->ctl_sock_path, 0666);
+	chmod(app->ctl_sock_path, 0660);
 
 	app->ctl_listen_fd = fd;
 	app->ctl_watch_id =
@@ -1043,6 +1051,9 @@ int main(int argc, char **argv)
 	int ret = 1;
 
 	get_ctl_sock_path(app.ctl_sock_path, sizeof(app.ctl_sock_path));
+	if (app.ctl_sock_path[0] == '\0') {
+		LOG("XDG_RUNTIME_DIR unset, control socket disabled");
+	}
 
 	for (int i = 1; i < argc; i++) {
 		int idx;
