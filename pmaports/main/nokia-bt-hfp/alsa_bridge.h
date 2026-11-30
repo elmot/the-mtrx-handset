@@ -34,6 +34,7 @@ void alsa_bridge_destroy(struct alsa_bridge *br);
 int alsa_bridge_start(struct alsa_bridge *br);
 void alsa_bridge_stop(struct alsa_bridge *br);
 bool alsa_bridge_is_running(const struct alsa_bridge *br);
+bool alsa_bridge_failed(const struct alsa_bridge *br);
 
 void alsa_bridge_set_output_mode(struct alsa_bridge *br, enum hfp_output_mode mode);
 void alsa_bridge_set_mic_source(struct alsa_bridge *br, enum hfp_mic_source mic);

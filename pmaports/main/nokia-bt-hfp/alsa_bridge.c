@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sched.h>
 #include <speex/speex_echo.h>
 #include <speex/speex_preprocess.h>
@@ -69,6 +70,7 @@ struct alsa_bridge {
 	pthread_t ul_thread;
 	_Atomic bool running;
 	_Atomic bool stop_req;
+	_Atomic bool failed;
 	_Atomic unsigned int xruns;
 	bool mixers_active;
 
@@ -263,9 +265,19 @@ static int run_pactl(const char *const argv[])
 		_exit(127);
 	}
 	int status = 0;
-	while (waitpid(pid, &status, 0) < 0) {
-		if (errno != EINTR)
-			return -1;
+	int i;
+	/* Poll instead of blocking: pipewire-pulse hanging must not freeze the
+	 * main loop (RFCOMM, AT timeouts, control socket). Give up after ~2 s. */
+	for (i = 0; i < 20; i++) {
+		if (waitpid(pid, &status, WNOHANG) == pid)
+			break;
+		usleep(100000);
+	}
+	if (i == 20) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &status, 0);
+		LOG("[pw] pactl timed out, killed");
+		return -1;
 	}
 	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
@@ -537,8 +549,11 @@ static int pcm_xfer(struct alsa_bridge *br, snd_pcm_t *pcm, int16_t *buf,
 		if (!br->stop_req && (err == -EPIPE || err == -ESTRPIPE))
 			LOG("[alsa] %s xrun #%u (%s), recovering", tag,
 			    ++br->xruns, snd_strerror(err));
-		if (xrun_recover(br, pcm, err, tag) < 0)
+		if (xrun_recover(br, pcm, err, tag) < 0) {
+			if (!br->stop_req)
+				br->failed = true;
 			return -1;
+		}
 		/* Restart playback with a full cushion, not a single period */
 		if (is_write)
 			pcm_write_silence(br, pcm, ch, PLAY_PREFILL_SAMPLES);
@@ -916,6 +931,7 @@ int alsa_bridge_start(struct alsa_bridge *br)
 	br->bg_ratio_sq = 49.0f; /* 7.0^2 */
 	br->xruns = 0;
 	br->stop_req = false;
+	br->failed = false;
 	br->running = true;
 
 	rc = pthread_create(&br->dl_thread, NULL, downlink_worker, br);
@@ -993,6 +1009,11 @@ void alsa_bridge_stop(struct alsa_bridge *br)
 bool alsa_bridge_is_running(const struct alsa_bridge *br)
 {
 	return br && br->running;
+}
+
+bool alsa_bridge_failed(const struct alsa_bridge *br)
+{
+	return br && br->failed;
 }
 
 static void refresh_active_mixers(struct alsa_bridge *br)
