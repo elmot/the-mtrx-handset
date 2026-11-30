@@ -652,10 +652,17 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 				"Missing FD list");
 			return;
 		}
+		if (fd_idx < 0 || fd_idx >= g_unix_fd_list_get_length(fd_list)) {
+			g_dbus_method_invocation_return_error(
+				invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+				"Bad fd index");
+			return;
+		}
 		fd = g_unix_fd_list_get(fd_list, fd_idx, &err);
 		if (fd < 0) {
-			g_dbus_method_invocation_return_gerror(invocation, err);
-			g_error_free(err);
+			g_dbus_method_invocation_return_error(
+				invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
+				"Bad fd index");
 			return;
 		}
 
@@ -693,7 +700,7 @@ static void register_bluez_profile(struct hfp_app *app)
 	g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
 	g_variant_builder_add(&b, "{sv}", "Name", g_variant_new_string("Handsfree"));
 	g_variant_builder_add(&b, "{sv}", "AutoConnect", g_variant_new_boolean(TRUE));
-	g_variant_builder_add(&b, "{sv}", "RequireAuthentication", g_variant_new_boolean(FALSE));
+	g_variant_builder_add(&b, "{sv}", "RequireAuthentication", g_variant_new_boolean(TRUE));
 	g_variant_builder_add(&b, "{sv}", "RequireAuthorization", g_variant_new_boolean(FALSE));
 	g_variant_builder_add(&b, "{sv}", "Version", g_variant_new_uint16(0x0107));
 	g_variant_builder_add(&b, "{sv}", "Features", g_variant_new_uint16(0x0017));
