@@ -811,9 +811,10 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 		struct alsa_bridge_cfg cfg;
 		alsa_bridge_get_cfg(app->bridge, &cfg);
 		snprintf(reply, reply_sz,
-			 "connected=%d slc=%d sco=%d bridge=%d peer=%s call=%d callsetup=%d caller=%s output=%s mic=%s vgs=%d vgm=%d mute=%d aec=%d ns=%d\n",
+			 "connected=%d slc=%d sco=%d bridge=%d bridge_failed=%d peer=%s call=%d callsetup=%d caller=%s output=%s mic=%s vgs=%d vgm=%d mute=%d aec=%d ns=%d\n",
 			 app->rfcomm_fd >= 0, app->slc_ready,
 			 app->sco_fd >= 0, alsa_bridge_is_running(app->bridge),
+			 alsa_bridge_failed(app->bridge),
 			 app->peer_addr[0] ? app->peer_addr : "-",
 			 app->val_call, app->val_callsetup,
 			 app->caller_id[0] ? app->caller_id : "-",
