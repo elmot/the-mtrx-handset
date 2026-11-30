@@ -532,6 +532,7 @@ static gboolean on_sco_accept(GIOChannel *src, GIOCondition cond, gpointer user_
 	struct hfp_app *app = user_data;
 	struct bt_sockaddr_sco peer;
 	socklen_t plen = sizeof(peer);
+	char peer_str[18];
 	int cfd;
 
 	if (cond & (G_IO_ERR | G_IO_NVAL)) {
@@ -546,9 +547,24 @@ static gboolean on_sco_accept(GIOChannel *src, GIOCondition cond, gpointer user_
 		return G_SOURCE_CONTINUE;
 	}
 
-	LOG("[sco] accepted incoming eSCO from %02X:%02X:%02X:%02X:%02X:%02X (fd=%d)",
-	    peer.sco_bdaddr[5], peer.sco_bdaddr[4], peer.sco_bdaddr[3],
-	    peer.sco_bdaddr[2], peer.sco_bdaddr[1], peer.sco_bdaddr[0], cfd);
+	if (!app->slc_ready || app->rfcomm_fd < 0) {
+		LOG("[sco] rejected SCO from %s: SLC not up", peer_str);
+		close(cfd);
+		return G_SOURCE_CONTINUE;
+	}
+
+	snprintf(peer_str, sizeof(peer_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+		 peer.sco_bdaddr[5], peer.sco_bdaddr[4], peer.sco_bdaddr[3],
+		 peer.sco_bdaddr[2], peer.sco_bdaddr[1], peer.sco_bdaddr[0]);
+
+	if (strcmp(peer_str, app->peer_addr) != 0) {
+		LOG("[sco] rejected SCO from %s (expected %s)", peer_str,
+		    app->peer_addr);
+		close(cfd);
+		return G_SOURCE_CONTINUE;
+	}
+
+	LOG("[sco] accepted incoming eSCO from %s (fd=%d)", peer_str, cfd);
 	/* Keep SCO fd open without writing to avoid btqcomsmd -EILSEQ (-84) */
 	attach_sco_fd(app, cfd);
 	return G_SOURCE_CONTINUE;
