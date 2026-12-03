@@ -79,7 +79,8 @@ struct alsa_bridge {
 	snd_pcm_t *cap_mic;
 	snd_pcm_t *play_sco;
 
-	SpeexEchoState *echo;
+	SpeexEchoState *echo;     /* AEC on the primary mic */
+	SpeexEchoState *echo_ref; /* AEC on the dual-mic noise reference */
 	SpeexPreprocessState *prep;
 
 	float nlms_w[NLMS_TAPS];
@@ -100,13 +101,12 @@ static int clamp_hfp_volume(int level)
 	return level;
 }
 
+/* 0 -> mute, 1..15 -> 15..124 linear */
 static long hfp_vol_to_wcd(int level)
 {
 	level = clamp_hfp_volume(level);
 	if (level == 0)
 		return 0;
-	if (level == 1)
-		return 15;
 	return 15 + (long)(level - 1) * 109 / 14;
 }
 
@@ -182,6 +182,17 @@ static void apply_mixer_table(snd_ctl_t *ctl, const struct mixer_entry *tbl,
 			       tbl[i].enum_val);
 }
 
+/*
+ * DPCM front-ends are named "<stream> (*)" (e.g. "MultiMedia1 (*)"), so match
+ * the first token exactly; a plain prefix match would also hit MultiMedia10+.
+ */
+static bool pcm_name_matches(const char *s, const char *want)
+{
+	size_t n = strlen(want);
+
+	return s && strncmp(s, want, n) == 0 && (s[n] == '\0' || s[n] == ' ');
+}
+
 static int find_msm8916_devs(struct alsa_devs *out)
 {
 	static const struct {
@@ -225,8 +236,8 @@ static int find_msm8916_devs(struct alsa_devs *out)
 						continue;
 					pid = snd_pcm_info_get_id(pinfo);
 					pname = snd_pcm_info_get_name(pinfo);
-					if ((pid && strcmp(pid, want[i].match) == 0) ||
-					    (pname && strcmp(pname, want[i].match) == 0))
+					if (pcm_name_matches(pid, want[i].match) ||
+					    pcm_name_matches(pname, want[i].match))
 						*(int *)((char *)out + want[i].off) = dev;
 				}
 			}
@@ -254,8 +265,13 @@ static bool pulse_socket_alive(void)
 	return stat(path, &st) == 0;
 }
 
+#define PACTL_TIMEOUT_MS 2000
+#define PACTL_POLL_MS 10
+
 static int run_pactl(const char *const argv[])
 {
+	int status = 0;
+	int waited;
 	pid_t pid = fork();
 
 	if (pid < 0)
@@ -271,19 +287,20 @@ static int run_pactl(const char *const argv[])
 		execvp(argv[0], (char *const *)argv);
 		_exit(127);
 	}
-	int status = 0;
-	int i;
-	/* Poll instead of blocking: pipewire-pulse hanging must not freeze the
-	 * main loop (RFCOMM, AT timeouts, control socket). Give up after ~2 s. */
-	for (i = 0; i < 20; i++) {
+
+	/*
+	 * Poll instead of blocking: a hung pipewire-pulse must not freeze the
+	 * main loop (RFCOMM, AT timeouts, control socket).
+	 */
+	for (waited = 0; waited < PACTL_TIMEOUT_MS; waited += PACTL_POLL_MS) {
 		if (waitpid(pid, &status, WNOHANG) == pid)
 			break;
-		usleep(100000);
+		usleep(PACTL_POLL_MS * 1000);
 	}
-	if (i == 20) {
+	if (waited >= PACTL_TIMEOUT_MS) {
 		kill(pid, SIGKILL);
 		waitpid(pid, &status, 0);
-		LOG("[pw] pactl timed out, killed");
+		LOG("[pw] %s %s timed out, killed", argv[0], argv[1]);
 		return -1;
 	}
 	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
@@ -614,11 +631,43 @@ static int16_t frame_peak(const int16_t *buf, size_t n)
 	return pk;
 }
 
+/*
+ * Feed the far-end reference to both echo cancellers, re-chunked into whole
+ * frames. Use the samples actually queued on play_spk (after drift_adjust):
+ * they are in the MI2S clock domain, like the mic capture. The raw SCO frames
+ * run on the Bluetooth clock and would slowly overflow or drain Speex's
+ * playback buffer. Serialised with speex_echo_capture() via aec_lock.
+ */
+static void aec_feed_playback(struct alsa_bridge *br, const int16_t *in,
+			      size_t n, int16_t *acc, size_t *fill)
+{
+	while (n > 0) {
+		size_t chunk = HFP_FRAME_SAMPLES - *fill;
+
+		if (chunk > n)
+			chunk = n;
+		memcpy(acc + *fill, in, chunk * sizeof(*in));
+		*fill += chunk;
+		in += chunk;
+		n -= chunk;
+		if (*fill < HFP_FRAME_SAMPLES)
+			break;
+
+		*fill = 0;
+		pthread_mutex_lock(&br->aec_lock);
+		speex_echo_playback(br->echo, acc);
+		speex_echo_playback(br->echo_ref, acc);
+		pthread_mutex_unlock(&br->aec_lock);
+	}
+}
+
 static void *downlink_worker(void *arg)
 {
 	struct alsa_bridge *br = arg;
 	int16_t buf[HFP_FRAME_SAMPLES];
 	int16_t out[HFP_FRAME_SAMPLES + 1];
+	int16_t ref_acc[HFP_FRAME_SAMPLES];
+	size_t ref_fill = 0;
 	unsigned int frames = 0;
 	int16_t sec_peak = 0;
 	snd_pcm_uframes_t play_buf = HFP_BUFFER_SAMPLES, play_period = HFP_FRAME_SAMPLES;
@@ -637,6 +686,7 @@ static void *downlink_worker(void *arg)
 	pcm_write_silence(br, br->play_spk, 1, PLAY_PREFILL_SAMPLES);
 
 	while (!br->stop_req) {
+		struct alsa_bridge_cfg cfg;
 		snd_pcm_uframes_t n_out;
 		snd_pcm_sframes_t avail;
 
@@ -660,13 +710,12 @@ static void *downlink_worker(void *arg)
 			     "dl_play") < 0)
 			break;
 
-		/* Feed the far-end reference to Speex so the uplink can cancel echo
-		 * from the mic. Serialised with speex_echo_capture() via aec_lock;
-		 * Speex's internal buffer aligns playback/capture across the two
-		 * clock domains (tail = AEC_TAIL_SAMPLES). */
-		pthread_mutex_lock(&br->aec_lock);
-		speex_echo_playback(br->echo, buf);
-		pthread_mutex_unlock(&br->aec_lock);
+		/* Only feed Speex while the uplink consumes it, or it overflows */
+		alsa_bridge_get_cfg(br, &cfg);
+		if (cfg.enable_aec && br->echo && br->echo_ref)
+			aec_feed_playback(br, out, n_out, ref_acc, &ref_fill);
+		else
+			ref_fill = 0;
 
 		/* Track queued playback; SCO and MI2S clocks are not locked */
 		avail = snd_pcm_avail(br->play_spk);
@@ -761,36 +810,59 @@ static void *uplink_worker(void *arg)
 	int16_t proc[HFP_FRAME_SAMPLES], out[HFP_FRAME_SAMPLES + 1];
 	unsigned int frames = 0;
 	int16_t mic_peak = 0, out_peak = 0;
-	snd_pcm_uframes_t sco_buf = HFP_BUFFER_SAMPLES;
+	snd_pcm_uframes_t sco_buf = HFP_BUFFER_SAMPLES, sco_period = HFP_FRAME_SAMPLES;
 	float fill_avg = DRIFT_TARGET_SAMPLES;
 	int adj = 0;
+	int aec_prev = -1;
 	bool verbose;
 
-	pcm_write_silence(br, br->play_sco, 1, PLAY_PREFILL_SAMPLES);
-	snd_pcm_get_params(br->play_sco, &sco_buf, NULL);
-	set_thread_rt("uplink", 20);
-
-	/* verbose is set at bridge creation and never changes at runtime, so
-	 * read it once (like the downlink) instead of every frame. */
+	/* verbose is fixed at bridge creation; read it once like the downlink */
 	pthread_mutex_lock(&br->cfg_lock);
 	verbose = br->cfg.verbose;
 	pthread_mutex_unlock(&br->cfg_lock);
+
+	set_thread_rt("uplink", 20);
+	/* snd_pcm_get_params() writes both outputs; NULL is not allowed */
+	snd_pcm_get_params(br->play_sco, &sco_buf, &sco_period);
+	pcm_write_silence(br, br->play_sco, 1, PLAY_PREFILL_SAMPLES);
 
 	while (!br->stop_req) {
 		struct alsa_bridge_cfg cfg;
 		snd_pcm_uframes_t n_out;
 		snd_pcm_sframes_t avail;
+		int pri_ch;
+		bool aec_on;
 
 		if (pcm_xfer(br, br->cap_mic, mic_stereo, HFP_FRAME_SAMPLES, 2,
 			     false, "ul_cap") < 0)
 			break;
 
+		alsa_bridge_get_cfg(br, &cfg);
+
+		/* ch0 = AMIC1, ch1 = AMIC3; the other mic is the noise reference */
+		pri_ch = cfg.mic_source == MIC_AMIC3 ? 1 : 0;
 		for (int i = 0; i < HFP_FRAME_SAMPLES; i++) {
-			pri[i] = mic_stereo[2 * i];
-			ref_mic[i] = mic_stereo[2 * i + 1];
+			pri[i] = mic_stereo[2 * i + pri_ch];
+			ref_mic[i] = mic_stereo[2 * i + 1 - pri_ch];
 		}
 
-		alsa_bridge_get_cfg(br, &cfg);
+		aec_on = cfg.enable_aec && br->echo && br->echo_ref;
+		if ((int)aec_on != aec_prev) {
+			/* Drop stale reference frames when AEC is (re-)enabled, and
+			 * stop the preprocessor using a stale residual-echo estimate
+			 * while it is off. */
+			if (aec_on) {
+				pthread_mutex_lock(&br->aec_lock);
+				speex_echo_state_reset(br->echo);
+				speex_echo_state_reset(br->echo_ref);
+				pthread_mutex_unlock(&br->aec_lock);
+			}
+			if (br->prep)
+				speex_preprocess_ctl(br->prep,
+						     SPEEX_PREPROCESS_SET_ECHO_STATE,
+						     aec_on ? br->echo : NULL);
+			aec_prev = aec_on;
+		}
 
 		if (verbose) {
 			int16_t pk = frame_peak(pri, HFP_FRAME_SAMPLES);
@@ -798,32 +870,35 @@ static void *uplink_worker(void *arg)
 				mic_peak = pk;
 		}
 
-		if (cfg.muted) {
-			memset(proc, 0, sizeof(proc));
+		/*
+		 * Cancel echo on both mics first, then reduce noise. NLMS is
+		 * time-varying, so running it before the AEC keeps changing the
+		 * echo path the AEC sees. Its noise reference must be echo-free
+		 * too, or NLMS re-injects the far end after the AEC. The AEC also
+		 * runs while muted so Speex's playback buffer keeps draining.
+		 */
+		if (aec_on) {
+			pthread_mutex_lock(&br->aec_lock);
+			speex_echo_capture(br->echo, pri, proc);
+			speex_echo_capture(br->echo_ref, ref_mic, mic);
+			pthread_mutex_unlock(&br->aec_lock);
+			memcpy(ref_mic, mic, sizeof(ref_mic));
 		} else {
-			/* AEC on the primary mic first, before noise reduction: NLMS is
-			 * a time-varying filter, so running it first makes the echo path
-			 * the AEC sees keep changing and forces the AEC to re-converge.
-			 * Noise reduction runs on the echo-cancelled signal instead. */
-			if (cfg.enable_aec && br->echo) {
-				pthread_mutex_lock(&br->aec_lock);
-				speex_echo_capture(br->echo, pri, proc);
-				pthread_mutex_unlock(&br->aec_lock);
-			} else {
-				memcpy(proc, pri, sizeof(proc));
-			}
-			if (cfg.enable_ns && br->prep) {
-				if (cfg.mic_source == MIC_DUAL) {
-					/* NLMS on the echo-cancelled primary mic, using the
-					 * secondary mic as the noise reference; mic is scratch. */
-					dual_mic_nc_process(br, proc, ref_mic, mic);
-					memcpy(proc, mic, sizeof(proc));
-				}
-				speex_preprocess_run(br->prep, proc);
-			}
+			memcpy(proc, pri, sizeof(proc));
 		}
 
-		if (cfg.verbose) {
+		if (cfg.muted) {
+			memset(proc, 0, sizeof(proc));
+		} else if (cfg.enable_ns && br->prep) {
+			if (cfg.mic_source == MIC_DUAL) {
+				/* mic is scratch for the NLMS output */
+				dual_mic_nc_process(br, proc, ref_mic, mic);
+				memcpy(proc, mic, sizeof(proc));
+			}
+			speex_preprocess_run(br->prep, proc);
+		}
+
+		if (verbose) {
 			int16_t pk = frame_peak(proc, HFP_FRAME_SAMPLES);
 			if (pk > out_peak)
 				out_peak = pk;
@@ -933,14 +1008,16 @@ int alsa_bridge_start(struct alsa_bridge *br)
 	br->echo = speex_echo_state_init(HFP_FRAME_SAMPLES, AEC_TAIL_SAMPLES);
 	if (br->echo)
 		speex_echo_ctl(br->echo, SPEEX_ECHO_SET_SAMPLING_RATE, &rate);
+	br->echo_ref = speex_echo_state_init(HFP_FRAME_SAMPLES, AEC_TAIL_SAMPLES);
+	if (br->echo_ref)
+		speex_echo_ctl(br->echo_ref, SPEEX_ECHO_SET_SAMPLING_RATE, &rate);
 
+	/* SPEEX_PREPROCESS_SET_ECHO_STATE is managed by the uplink */
 	br->prep = speex_preprocess_state_init(HFP_FRAME_SAMPLES, HFP_RATE);
 	if (br->prep) {
 		speex_preprocess_ctl(br->prep, SPEEX_PREPROCESS_SET_DENOISE, &val_on);
 		speex_preprocess_ctl(br->prep, SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, &noise_db);
 		speex_preprocess_ctl(br->prep, SPEEX_PREPROCESS_SET_AGC, &val_off);
-		if (br->echo)
-			speex_preprocess_ctl(br->prep, SPEEX_PREPROCESS_SET_ECHO_STATE, br->echo);
 	}
 
 	memset(br->nlms_w, 0, sizeof(br->nlms_w));
@@ -1017,6 +1094,10 @@ void alsa_bridge_stop(struct alsa_bridge *br)
 	if (br->echo) {
 		speex_echo_state_destroy(br->echo);
 		br->echo = NULL;
+	}
+	if (br->echo_ref) {
+		speex_echo_state_destroy(br->echo_ref);
+		br->echo_ref = NULL;
 	}
 
 	if (br->mixers_active) {
