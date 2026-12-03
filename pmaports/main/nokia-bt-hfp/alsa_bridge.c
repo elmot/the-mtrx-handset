@@ -110,6 +110,7 @@ static long hfp_vol_to_wcd(int level)
 	return 15 + (long)(level - 1) * 109 / 14;
 }
 
+/* Writes one value to every channel (count); not suited for stereo balance. */
 static void set_mixer_ctrl(snd_ctl_t *ctl, const char *name, long val_int,
 			   const char *val_enum)
 {

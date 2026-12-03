@@ -4,7 +4,7 @@ PREFIX ?= /usr
 
 # abuild overrides CFLAGS/LDFLAGS; keep warnings, std, and section GC regardless
 CFLAGS ?= -Os
-override CFLAGS += -Wall -Wextra -Wshadow -std=gnu11 -ffunction-sections -fdata-sections
+override CFLAGS += -Wall -Wextra -Wshadow -Wformat=2 -Werror=implicit-function-declaration -pthread -std=gnu11 -ffunction-sections -fdata-sections
 override LDFLAGS += -Wl,--gc-sections
 PKGS := gio-2.0 gio-unix-2.0 alsa speexdsp
 

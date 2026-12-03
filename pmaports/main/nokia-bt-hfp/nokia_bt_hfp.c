@@ -124,6 +124,7 @@ struct hfp_app {
 	bool at_inflight;
 	char at_current[128];
 	guint at_timeout_id;
+	gint64 at_timeout_us;
 
 	unsigned int ag_features;
 	bool slc_ready;
@@ -238,13 +239,21 @@ static void run_call_hook(struct hfp_app *app, const char *event)
 	if (home && home[0]) {
 		snprintf(hook, sizeof(hook), "%s/.config/nokia-bt-hfp/hook", home);
 		if (stat(hook, &st) == 0 && (st.st_mode & S_IXUSR)) {
+			GError *err = NULL;
 			char *argv[] = { hook, (char *)event, app->peer_addr,
 					 app->caller_id, NULL };
-			g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
-				      NULL, NULL, NULL, NULL);
+			if (!g_spawn_async(NULL, argv, NULL,
+					   G_SPAWN_DEFAULT, NULL, NULL, NULL,
+					   &err)) {
+				LOG("[hook] spawn %s failed: %s", hook,
+				    err ? err->message : "unknown");
+				g_clear_error(&err);
+			}
 		}
 	}
 }
+
+static void close_rfcomm(struct hfp_app *app);
 
 static gboolean on_at_timeout(gpointer user_data)
 {
@@ -254,6 +263,12 @@ static gboolean on_at_timeout(gpointer user_data)
 	if (app->at_inflight) {
 		LOG("[hfp] AT timeout waiting for response to: %s", app->at_current);
 		app->at_inflight = false;
+		if (!app->slc_ready) {
+			LOG("[hfp] SLC timed out, dropping RFCOMM");
+			close_rfcomm(app);
+			return G_SOURCE_REMOVE;
+		}
+		app->at_timeout_us = g_get_monotonic_time();
 		pump_at_queue(app);
 	}
 	return G_SOURCE_REMOVE;
@@ -273,7 +288,9 @@ static void pump_at_queue(struct hfp_app *app)
 	app->at_head = (app->at_head + 1) % AT_QUEUE_SIZE;
 
 	len = (size_t)snprintf(wire, sizeof(wire), "%s\r", app->at_current);
-	w = write(app->rfcomm_fd, wire, len);
+	do {
+		w = write(app->rfcomm_fd, wire, len);
+	} while (w < 0 && errno == EINTR);
 	if (w != (ssize_t)len)
 		LOG("[hfp] RFCOMM write '%s' failed: %s", app->at_current,
 		    w < 0 ? strerror(errno) : "short write");
@@ -315,17 +332,17 @@ static void parse_cind_map(struct hfp_app *app, const char *line)
 	int idx = 1;
 
 	memset(&app->cind, 0, sizeof(app->cind));
-	while ((p = strchr(p, '(')) != NULL) {
-		const char *q1 = strchr(p, '"');
-		const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+	while ((p = strchr(p, '"')) != NULL) {
+		const char *q1 = p + 1;
+		const char *q2 = strchr(q1, '"');
 		size_t len;
 
-		if (!q1 || !q2)
+		if (!q2)
 			break;
-		len = (size_t)(q2 - q1 - 1);
+		len = (size_t)(q2 - q1);
 		for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
 			if (strlen(names[i].name) == len &&
-			    strncmp(q1 + 1, names[i].name, len) == 0)
+			    strncmp(q1, names[i].name, len) == 0)
 				*(int *)((char *)&app->cind + names[i].off) = idx;
 		}
 		idx++;
@@ -456,7 +473,15 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 			app->at_timeout_id = 0;
 		}
 		if (app->at_inflight) {
-			if (strncmp(app->at_current, "AT+BRSF=", 8) == 0 && ok) {
+			app->at_timeout_us = 0;
+			if (strncmp(app->at_current, "AT+BRSF=", 8) == 0) {
+				if (!ok) {
+					LOG("[hfp] AT+BRSF rejected (%s), dropping RFCOMM",
+					    line);
+					app->at_inflight = false;
+					close_rfcomm(app);
+					return;
+				}
 				struct alsa_bridge_cfg cfg;
 				char at[32];
 
@@ -474,13 +499,24 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 				queue_at(app, at);
 				snprintf(at, sizeof(at), "AT+VGM=%d", cfg.vgm_level);
 				queue_at(app, at);
-			} else if (strncmp(app->at_current, "AT+CMER=", 8) == 0 && ok) {
+			} else if (strncmp(app->at_current, "AT+CMER=", 8) == 0 && ok &&
+				   !(app->ag_features & (1U << 0))) {
+				app->slc_ready = true;
+				LOG("[hfp] SLC established");
+				emit_hfp_state(app);
+			} else if (strcmp(app->at_current, "AT+CHLD=?") == 0 && ok &&
+				   !app->slc_ready) {
 				app->slc_ready = true;
 				LOG("[hfp] SLC established");
 				emit_hfp_state(app);
 			}
 			app->at_inflight = false;
 			pump_at_queue(app);
+		} else if (app->at_timeout_us > 0 &&
+			   g_get_monotonic_time() - app->at_timeout_us <
+				   2 * G_USEC_PER_SEC) {
+			LOG("[hfp] ignoring late %s after timeout", line);
+			app->at_timeout_us = 0;
 		}
 	}
 }
@@ -531,7 +567,11 @@ static void close_rfcomm(struct hfp_app *app)
 	app->rx_len = 0;
 	app->at_head = app->at_tail = 0;
 	app->at_inflight = false;
+	app->at_current[0] = '\0';
+	app->at_timeout_us = 0;
+	app->ag_features = 0;
 	app->slc_ready = false;
+	memset(&app->cind, 0, sizeof(app->cind));
 	if (app->val_call == HFP_CALL_ACTIVE ||
 	    app->val_callsetup != HFP_CALLSETUP_IDLE) {
 		app->caller_id[0] = '\0';
@@ -549,18 +589,12 @@ static gboolean on_rfcomm_io(GIOChannel *src, GIOCondition cond, gpointer user_d
 	struct hfp_app *app = user_data;
 	int fd = g_io_channel_unix_get_fd(src);
 
-	if (cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) {
-		LOG("[hfp] RFCOMM disconnected");
-		close_rfcomm(app);
-		return G_SOURCE_REMOVE;
-	}
-
 	if (cond & G_IO_IN) {
 		ssize_t n = read(fd, app->rx_buf + app->rx_len,
 				 sizeof(app->rx_buf) - 1 - app->rx_len);
 		if (n <= 0) {
 			if (n < 0 && (errno == EAGAIN || errno == EINTR))
-				return G_SOURCE_CONTINUE;
+				goto check_hup;
 			LOG("[hfp] RFCOMM EOF/read err: %s",
 			    n == 0 ? "EOF" : strerror(errno));
 			close_rfcomm(app);
@@ -575,6 +609,9 @@ static gboolean on_rfcomm_io(GIOChannel *src, GIOCondition cond, gpointer user_d
 				app->rx_buf[i] = '\0';
 				if (i > start)
 					handle_at_line(app, app->rx_buf + start);
+				/* A handler (e.g. AT+BRSF error) may have closed RFCOMM */
+				if (app->rfcomm_fd < 0)
+					return G_SOURCE_REMOVE;
 				start = i + 1;
 			}
 		}
@@ -585,6 +622,13 @@ static gboolean on_rfcomm_io(GIOChannel *src, GIOCondition cond, gpointer user_d
 		} else if (app->rx_len >= sizeof(app->rx_buf) - 1) {
 			app->rx_len = 0;
 		}
+	}
+
+check_hup:
+	if (cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) {
+		LOG("[hfp] RFCOMM disconnected");
+		close_rfcomm(app);
+		return G_SOURCE_REMOVE;
 	}
 	return G_SOURCE_CONTINUE;
 }
@@ -698,14 +742,16 @@ static int setup_sco_listener(struct hfp_app *app)
 			BTPROTO_SCO);
 
 	if (fd < 0) {
-		LOG("[sco] socket(BTPROTO_SCO) failed: %s", strerror(errno));
-		return -errno;
+		int err = errno;
+		LOG("[sco] socket(BTPROTO_SCO) failed: %s", strerror(err));
+		return -err;
 	}
 	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
 	    listen(fd, 4) < 0) {
-		LOG("[sco] bind/listen failed: %s", strerror(errno));
+		int err = errno;
+		LOG("[sco] bind/listen failed: %s", strerror(err));
 		close(fd);
-		return -errno;
+		return -err;
 	}
 
 	app->sco_listen_fd = fd;
@@ -823,7 +869,11 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 		    app->device_path, app->peer_addr, fd);
 		g_dbus_method_invocation_return_value(invocation, NULL);
 
-		/* Initiate HFP 1.7 SLC: bits 0|1|2|4|5|7 = 183 */
+		/*
+		 * Initiate HFP 1.7 SLC: bits 0|1|2|4|5|7 = 183.
+		 * Codec negotiation (bit 7) is enabled so we can advertise CVSD-only
+		 * via AT+BAC=1, matching SDP Features=0x0017 (wideband omitted).
+		 */
 		emit_hfp_state(app);
 		emit_audio_state(app);
 		queue_at(app, "AT+BRSF=183");
@@ -955,8 +1005,10 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 		}
 	} else if (strcmp(cmd, "mic") == 0 && arg) {
 		idx = lookup_name(mic_names, G_N_ELEMENTS(mic_names), arg);
-		if (idx < 0)
-			idx = MIC_DUAL;
+		if (idx < 0) {
+			snprintf(reply, reply_sz, "ERR invalid mic source\n");
+			return;
+		}
 		alsa_bridge_set_mic_source(app->bridge, (enum hfp_mic_source)idx);
 		snprintf(reply, reply_sz, "OK mic %s\n", mic_names[idx]);
 	} else if (strcmp(cmd, "mute") == 0 || strcmp(cmd, "unmute") == 0) {
@@ -1037,9 +1089,10 @@ static int setup_ctl_socket(struct hfp_app *app)
 	old_umask = umask(0007);
 	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
 	    listen(fd, 8) < 0) {
+		int err = errno;
 		umask(old_umask);
 		close(fd);
-		return -errno;
+		return -err;
 	}
 	umask(old_umask);
 	chmod(app->ctl_sock_path, 0660);
@@ -1071,6 +1124,21 @@ static void apply_jack_state(struct hfp_app *app, bool inserted)
 	}
 }
 
+static void sync_jack_switch(struct hfp_app *app, int fd, bool only_if_inserted)
+{
+	unsigned long sw_bits[(SW_MAX + 8 * sizeof(unsigned long)) /
+			      (8 * sizeof(unsigned long))] = { 0 };
+
+	if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
+		bool inserted = (sw_bits[SW_HEADPHONE_INSERT /
+					 (8 * sizeof(unsigned long))] >>
+				 (SW_HEADPHONE_INSERT %
+				  (8 * sizeof(unsigned long)))) & 1UL;
+		if (!only_if_inserted || inserted)
+			apply_jack_state(app, inserted);
+	}
+}
+
 static gboolean on_jack_io(GIOChannel *src, GIOCondition cond, gpointer user_data)
 {
 	struct hfp_app *app = user_data;
@@ -1083,7 +1151,9 @@ static gboolean on_jack_io(GIOChannel *src, GIOCondition cond, gpointer user_dat
 	}
 
 	while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-		if (ev.type == EV_SW && ev.code == SW_HEADPHONE_INSERT) {
+		if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+			sync_jack_switch(app, fd, false);
+		} else if (ev.type == EV_SW && ev.code == SW_HEADPHONE_INSERT) {
 			apply_jack_state(app, ev.value != 0);
 		} else if (ev.type == EV_KEY && ev.code == KEY_MEDIA && ev.value == 1) {
 			if (app->rfcomm_fd >= 0) {
@@ -1100,7 +1170,6 @@ static gboolean on_jack_io(GIOChannel *src, GIOCondition cond, gpointer user_dat
 
 static void setup_jack_listener(struct hfp_app *app)
 {
-	unsigned long sw_bits[(SW_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long))] = { 0 };
 	int fd = open(JACK_EVDEV_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 
 	if (fd < 0) {
@@ -1111,19 +1180,16 @@ static void setup_jack_listener(struct hfp_app *app)
 	app->jack_watch_id =
 		watch_fd(fd, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL, on_jack_io, app);
 
-	if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
-		bool inserted = (sw_bits[SW_HEADPHONE_INSERT / (8 * sizeof(unsigned long))] >>
-				 (SW_HEADPHONE_INSERT % (8 * sizeof(unsigned long)))) & 1UL;
-		if (inserted)
-			apply_jack_state(app, true);
-	}
+	sync_jack_switch(app, fd, true);
 	LOG("[jack] monitoring wired headset jack on %s", JACK_EVDEV_PATH);
 }
 
 static int send_ctl_cli(const char *sock_path, int argc, char **argv, int start)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	char cmd[256] = { 0 }, buf[512];
+	struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+	char cmd[256], buf[512];
+	size_t cmd_len = 0, sent = 0;
 	int fd;
 	ssize_t n;
 
@@ -1133,30 +1199,53 @@ static int send_ctl_cli(const char *sock_path, int argc, char **argv, int start)
 	}
 
 	for (int i = start; i < argc; i++) {
-		if (i > start)
-			strncat(cmd, " ", sizeof(cmd) - strlen(cmd) - 1);
-		strncat(cmd, argv[i], sizeof(cmd) - strlen(cmd) - 1);
+		int w = snprintf(cmd + cmd_len, sizeof(cmd) - cmd_len, "%s%s",
+				 i > start ? " " : "", argv[i]);
+		if (w < 0 || (size_t)w >= sizeof(cmd) - cmd_len) {
+			LOG("Command too long (max %zu bytes)", sizeof(cmd) - 2);
+			return 1;
+		}
+		cmd_len += (size_t)w;
 	}
-	strncat(cmd, "\n", sizeof(cmd) - strlen(cmd) - 1);
+	if (cmd_len + 2 > sizeof(cmd)) {
+		LOG("Command too long (max %zu bytes)", sizeof(cmd) - 2);
+		return 1;
+	}
+	cmd[cmd_len++] = '\n';
+	cmd[cmd_len] = '\0';
 
 	fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0) {
 		perror("socket");
 		return 1;
 	}
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		perror("connect nokia-bt-hfp");
 		close(fd);
 		return 1;
 	}
-	(void)write(fd, cmd, strlen(cmd));
+	while (sent < cmd_len) {
+		ssize_t w = write(fd, cmd + sent, cmd_len - sent);
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("write nokia-bt-hfp");
+			close(fd);
+			return 1;
+		}
+		sent += (size_t)w;
+	}
 	while ((n = read(fd, buf, sizeof(buf) - 1)) > 0) {
 		buf[n] = '\0';
 		fputs(buf, stdout);
 	}
+	if (n < 0)
+		perror("read nokia-bt-hfp");
 	close(fd);
-	return 0;
+	return n < 0 ? 1 : 0;
 }
 
 static gboolean on_quit_signal(gpointer user_data)
@@ -1185,6 +1274,7 @@ int main(int argc, char **argv)
 	const GDBusInterfaceVTable vtable = { .method_call = handle_profile_method };
 	GDBusNodeInfo *introspection = NULL;
 	GError *err = NULL;
+	guint sigint_id = 0, sigterm_id = 0;
 	int ret = 1;
 
 	get_ctl_sock_path(app.ctl_sock_path, sizeof(app.ctl_sock_path));
@@ -1201,7 +1291,12 @@ int main(int argc, char **argv)
 			bcfg.output_mode = (enum hfp_output_mode)idx;
 		} else if (strcmp(argv[i], "--mic") == 0 && i + 1 < argc) {
 			idx = lookup_name(mic_names, G_N_ELEMENTS(mic_names), argv[++i]);
-			bcfg.mic_source = idx >= 0 ? (enum hfp_mic_source)idx : MIC_DUAL;
+			if (idx < 0) {
+				LOG("Invalid mic source: %s (expected dual|amic1|amic3)",
+				    argv[i]);
+				return 1;
+			}
+			bcfg.mic_source = (enum hfp_mic_source)idx;
 		} else if (strcmp(argv[i], "--no-aec") == 0) {
 			bcfg.enable_aec = false;
 		} else if (strcmp(argv[i], "--no-ns") == 0) {
@@ -1255,15 +1350,16 @@ int main(int argc, char **argv)
 		LOG("[ctl] failed to bind %s", app.ctl_sock_path);
 
 	app.loop = g_main_loop_new(NULL, FALSE);
-	g_unix_signal_add(SIGINT, on_quit_signal, app.loop);
-	g_unix_signal_add(SIGTERM, on_quit_signal, app.loop);
+	sigint_id = g_unix_signal_add(SIGINT, on_quit_signal, app.loop);
+	sigterm_id = g_unix_signal_add(SIGTERM, on_quit_signal, app.loop);
 	signal(SIGPIPE, SIG_IGN);
 
 	app.bluez_watch_id = g_bus_watch_name_on_connection(
 		app.sys_bus, "org.bluez", G_BUS_NAME_WATCHER_FLAGS_NONE,
 		on_bluez_appeared, on_bluez_vanished, &app, NULL);
 
-	LOG("[main] nokia-bt-hfp started (ctl=%s)", app.ctl_sock_path);
+	LOG("[main] nokia-bt-hfp started (ctl=%s)",
+	    app.ctl_sock_path[0] ? app.ctl_sock_path : "disabled");
 	g_main_loop_run(app.loop);
 	LOG("[main] shutting down");
 	ret = 0;
@@ -1271,6 +1367,19 @@ int main(int argc, char **argv)
 out:
 	g_clear_error(&err);
 	close_rfcomm(&app);
+	if (app.sys_bus && app.bluez_owner[0]) {
+		GVariant *unreg = g_dbus_connection_call_sync(
+			app.sys_bus, "org.bluez", "/org/bluez",
+			"org.bluez.ProfileManager1", "UnregisterProfile",
+			g_variant_new("(o)", PROFILE_OBJ_PATH),
+			NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
+		if (unreg)
+			g_variant_unref(unreg);
+	}
+	if (sigint_id)
+		g_source_remove(sigint_id);
+	if (sigterm_id)
+		g_source_remove(sigterm_id);
 	if (app.sco_listen_watch_id)
 		g_source_remove(app.sco_listen_watch_id);
 	if (app.sco_listen_fd >= 0)
