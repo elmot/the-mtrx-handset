@@ -36,6 +36,7 @@ struct bt_sockaddr_sco {
 #define HFP_HF_UUID "0000111e-0000-1000-8000-00805f9b34fb"
 #define PROFILE_OBJ_PATH "/org/nokia/BtHfpProfile"
 #define AT_QUEUE_SIZE 24
+#define BRIDGE_MAX_RESTARTS 3
 
 #define LOG(fmt, ...) fprintf(stderr, fmt "\n", ##__VA_ARGS__)
 
@@ -95,8 +96,11 @@ struct hfp_app {
 	GDBusConnection *sys_bus;
 	guint reg_id;
 	guint bluez_watch_id;
+	char bluez_owner[256]; /* unique bus name of org.bluez */
 
 	struct alsa_bridge *bridge;
+	guint bridge_watch_id;
+	int bridge_restarts;
 	char ctl_sock_path[256];
 
 	int ctl_listen_fd;
@@ -174,10 +178,17 @@ static bool parse_hfp_volume(const char *text, int *volume)
 static int get_ctl_sock_path(char *out, size_t sz)
 {
 	const char *xdg = getenv("XDG_RUNTIME_DIR");
+	struct sockaddr_un addr;
+	int n;
 
+	out[0] = '\0';
 	if (!xdg || !xdg[0])
 		return -1;
-	snprintf(out, sz, "%s/nokia-bt-hfp.sock", xdg);
+	n = snprintf(out, sz, "%s/nokia-bt-hfp.sock", xdg);
+	if (n < 0 || (size_t)n >= sz || (size_t)n >= sizeof(addr.sun_path)) {
+		out[0] = '\0';
+		return -1;
+	}
 	return 0;
 }
 
@@ -330,24 +341,35 @@ static void apply_indicator(struct hfp_app *app, int idx, int val)
 		return;
 	if (idx == app->cind.call) {
 		enum hfp_call_state prev = app->val_call;
+
+		if (val < HFP_CALL_IDLE || val > HFP_CALL_ACTIVE)
+			return;
 		app->val_call = (enum hfp_call_state)val;
-		if (val == HFP_CALL_ACTIVE && prev == HFP_CALL_IDLE)
+		if (val == HFP_CALL_ACTIVE && prev == HFP_CALL_IDLE) {
 			run_call_hook(app, "active");
-		else if (val == HFP_CALL_IDLE && prev == HFP_CALL_ACTIVE) {
+		} else if (val == HFP_CALL_IDLE && prev == HFP_CALL_ACTIVE) {
 			app->caller_id[0] = '\0';
 			run_call_hook(app, "ended");
 		}
 	} else if (idx == app->cind.callsetup) {
 		enum hfp_callsetup_state prev = app->val_callsetup;
+
+		if (val < HFP_CALLSETUP_IDLE || val > HFP_CALLSETUP_ALERTING)
+			return;
 		app->val_callsetup = (enum hfp_callsetup_state)val;
-		if (val == HFP_CALLSETUP_INCOMING && prev != HFP_CALLSETUP_INCOMING)
+		if (val == HFP_CALLSETUP_INCOMING && prev != HFP_CALLSETUP_INCOMING) {
 			run_call_hook(app, "incoming");
-		else if (val == HFP_CALLSETUP_IDLE && prev != HFP_CALLSETUP_IDLE &&
-			 app->val_call == HFP_CALL_IDLE) {
+		} else if (val == HFP_CALLSETUP_IDLE && prev != HFP_CALLSETUP_IDLE &&
+			   app->val_call == HFP_CALL_IDLE) {
 			app->caller_id[0] = '\0';
 			run_call_hook(app, "ended");
+		} else if (val >= HFP_CALLSETUP_DIALING &&
+			   prev < HFP_CALLSETUP_DIALING) {
+			emit_hfp_state(app); /* "outgoing" */
 		}
 	} else if (idx == app->cind.callheld) {
+		if (val < HFP_CALLHELD_NONE || val > HFP_CALLHELD_HELD)
+			return;
 		app->val_callheld = (enum hfp_callheld_state)val;
 	}
 }
@@ -476,6 +498,10 @@ static guint watch_fd(int fd, GIOCondition cond, GIOFunc cb, gpointer data)
 
 static void close_sco(struct hfp_app *app)
 {
+	if (app->bridge_watch_id) {
+		g_source_remove(app->bridge_watch_id);
+		app->bridge_watch_id = 0;
+	}
 	if (app->sco_watch_id) {
 		g_source_remove(app->sco_watch_id);
 		app->sco_watch_id = 0;
@@ -585,6 +611,30 @@ static gboolean on_sco_conn_io(GIOChannel *src, GIOCondition cond, gpointer user
 	return G_SOURCE_CONTINUE;
 }
 
+/* Restart the audio bridge if a worker died or the initial start failed */
+static gboolean on_bridge_watchdog(gpointer user_data)
+{
+	struct hfp_app *app = user_data;
+	bool failed = alsa_bridge_failed(app->bridge);
+
+	if (alsa_bridge_is_running(app->bridge) && !failed)
+		return G_SOURCE_CONTINUE;
+	if (app->bridge_restarts >= BRIDGE_MAX_RESTARTS) {
+		LOG("[sco] audio bridge still down after %d restarts, giving up",
+		    BRIDGE_MAX_RESTARTS);
+		app->bridge_watch_id = 0;
+		return G_SOURCE_REMOVE;
+	}
+	app->bridge_restarts++;
+	LOG("[sco] audio bridge %s, restarting (%d/%d)",
+	    failed ? "failed" : "not running", app->bridge_restarts,
+	    BRIDGE_MAX_RESTARTS);
+	alsa_bridge_stop(app->bridge);
+	if (alsa_bridge_start(app->bridge) < 0)
+		LOG("[sco] audio bridge restart failed");
+	return G_SOURCE_CONTINUE;
+}
+
 static void attach_sco_fd(struct hfp_app *app, int fd)
 {
 	close_sco(app);
@@ -593,6 +643,8 @@ static void attach_sco_fd(struct hfp_app *app, int fd)
 		fd, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL, on_sco_conn_io, app);
 	if (alsa_bridge_start(app->bridge) < 0)
 		LOG("[sco] failed to start ALSA INT_BT_SCO bridge");
+	app->bridge_restarts = 0;
+	app->bridge_watch_id = g_timeout_add_seconds(1, on_bridge_watchdog, app);
 }
 
 static gboolean on_sco_accept(GIOChannel *src, GIOCondition cond, gpointer user_data)
@@ -608,22 +660,23 @@ static gboolean on_sco_accept(GIOChannel *src, GIOCondition cond, gpointer user_
 		return G_SOURCE_REMOVE;
 	}
 
-	cfd = accept(g_io_channel_unix_get_fd(src), (struct sockaddr *)&peer, &plen);
+	cfd = accept4(g_io_channel_unix_get_fd(src), (struct sockaddr *)&peer,
+		      &plen, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (cfd < 0) {
 		if (errno != EAGAIN && errno != EINTR)
 			LOG("[sco] accept failed: %s", strerror(errno));
 		return G_SOURCE_CONTINUE;
 	}
 
+	snprintf(peer_str, sizeof(peer_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+		 peer.sco_bdaddr[5], peer.sco_bdaddr[4], peer.sco_bdaddr[3],
+		 peer.sco_bdaddr[2], peer.sco_bdaddr[1], peer.sco_bdaddr[0]);
+
 	if (!app->slc_ready || app->rfcomm_fd < 0) {
 		LOG("[sco] rejected SCO from %s: SLC not up", peer_str);
 		close(cfd);
 		return G_SOURCE_CONTINUE;
 	}
-
-	snprintf(peer_str, sizeof(peer_str), "%02X:%02X:%02X:%02X:%02X:%02X",
-		 peer.sco_bdaddr[5], peer.sco_bdaddr[4], peer.sco_bdaddr[3],
-		 peer.sco_bdaddr[2], peer.sco_bdaddr[1], peer.sco_bdaddr[0]);
 
 	if (strcmp(peer_str, app->peer_addr) != 0) {
 		LOG("[sco] rejected SCO from %s (expected %s)", peer_str,
@@ -687,9 +740,19 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 {
 	struct hfp_app *app = user_data;
 	(void)conn;
-	(void)sender;
 	(void)obj_path;
 	(void)iface_name;
+
+	/* The bus policy lets several groups send Profile1; only BlueZ may */
+	if (!sender || !app->bluez_owner[0] ||
+	    strcmp(sender, app->bluez_owner) != 0) {
+		LOG("[bluez] rejected %s from %s", method_name,
+		    sender ? sender : "(null)");
+		g_dbus_method_invocation_return_error(
+			invocation, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED,
+			"Only org.bluez may call this method");
+		return;
+	}
 
 	if (strcmp(method_name, "Release") == 0) {
 		LOG("[bluez] Profile1.Release called");
@@ -735,8 +798,10 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 		fd = g_unix_fd_list_get(fd_list, fd_idx, &err);
 		if (fd < 0) {
 			g_dbus_method_invocation_return_error(
-				invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS,
-				"Bad fd index");
+				invocation, G_IO_ERROR, G_IO_ERROR_FAILED,
+				"Cannot get RFCOMM fd: %s",
+				err ? err->message : "unknown");
+			g_clear_error(&err);
 			return;
 		}
 
@@ -801,7 +866,7 @@ static void on_bluez_appeared(GDBusConnection *conn, const gchar *name,
 	struct hfp_app *app = user_data;
 	(void)conn;
 	(void)name;
-	(void)owner;
+	g_strlcpy(app->bluez_owner, owner ? owner : "", sizeof(app->bluez_owner));
 	register_bluez_profile(app);
 }
 
@@ -811,6 +876,7 @@ static void on_bluez_vanished(GDBusConnection *conn, const gchar *name,
 	struct hfp_app *app = user_data;
 	(void)conn;
 	(void)name;
+	app->bluez_owner[0] = '\0';
 	close_rfcomm(app);
 }
 
@@ -843,12 +909,12 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 		struct alsa_bridge_cfg cfg;
 		alsa_bridge_get_cfg(app->bridge, &cfg);
 		snprintf(reply, reply_sz,
-			 "connected=%d slc=%d sco=%d bridge=%d bridge_failed=%d peer=%s call=%d callsetup=%d caller=%s output=%s mic=%s vgs=%d vgm=%d mute=%d aec=%d ns=%d\n",
+			 "connected=%d slc=%d sco=%d bridge=%d bridge_failed=%d peer=%s call=%d callsetup=%d callheld=%d caller=%s output=%s mic=%s vgs=%d vgm=%d mute=%d aec=%d ns=%d\n",
 			 app->rfcomm_fd >= 0, app->slc_ready,
 			 app->sco_fd >= 0, alsa_bridge_is_running(app->bridge),
 			 alsa_bridge_failed(app->bridge),
 			 app->peer_addr[0] ? app->peer_addr : "-",
-			 app->val_call, app->val_callsetup,
+			 app->val_call, app->val_callsetup, app->val_callheld,
 			 app->caller_id[0] ? app->caller_id : "-",
 			 output_names[cfg.output_mode],
 			 mic_names[cfg.mic_source], cfg.vgs_level,
@@ -939,7 +1005,7 @@ static gboolean on_ctl_accept(GIOChannel *src, GIOCondition cond, gpointer user_
 		return G_SOURCE_REMOVE;
 	}
 
-	cfd = accept(g_io_channel_unix_get_fd(src), NULL, NULL);
+	cfd = accept4(g_io_channel_unix_get_fd(src), NULL, NULL, SOCK_CLOEXEC);
 	if (cfd < 0)
 		return G_SOURCE_CONTINUE;
 
@@ -1061,6 +1127,11 @@ static int send_ctl_cli(const char *sock_path, int argc, char **argv, int start)
 	int fd;
 	ssize_t n;
 
+	if (!sock_path[0]) {
+		LOG("XDG_RUNTIME_DIR unset or too long, cannot reach nokia-bt-hfp");
+		return 1;
+	}
+
 	for (int i = start; i < argc; i++) {
 		if (i > start)
 			strncat(cmd, " ", sizeof(cmd) - strlen(cmd) - 1);
@@ -1117,9 +1188,8 @@ int main(int argc, char **argv)
 	int ret = 1;
 
 	get_ctl_sock_path(app.ctl_sock_path, sizeof(app.ctl_sock_path));
-	if (app.ctl_sock_path[0] == '\0') {
-		LOG("XDG_RUNTIME_DIR unset, control socket disabled");
-	}
+	if (app.ctl_sock_path[0] == '\0')
+		LOG("XDG_RUNTIME_DIR unset or too long, control socket disabled");
 
 	for (int i = 1; i < argc; i++) {
 		int idx;
@@ -1180,7 +1250,8 @@ int main(int argc, char **argv)
 
 	if (setup_sco_listener(&app) < 0)
 		goto out;
-	if (setup_ctl_socket(&app) < 0)
+	/* An empty path would bind a world-reachable abstract socket */
+	if (app.ctl_sock_path[0] && setup_ctl_socket(&app) < 0)
 		LOG("[ctl] failed to bind %s", app.ctl_sock_path);
 
 	app.loop = g_main_loop_new(NULL, FALSE);
