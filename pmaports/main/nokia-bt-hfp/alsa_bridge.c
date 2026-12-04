@@ -5,8 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <signal.h>
 #include <sched.h>
+#include <signal.h>
 #include <speex/speex_echo.h>
 #include <speex/speex_preprocess.h>
 #include <stdatomic.h>
@@ -129,7 +129,8 @@ static void set_mixer_ctrl(snd_ctl_t *ctl, const char *name, long val_int,
 	snd_ctl_elem_id_set_name(id, name);
 	snd_ctl_elem_info_set_id(info, id);
 
-	if ((err = snd_ctl_elem_info(ctl, info)) < 0) {
+	err = snd_ctl_elem_info(ctl, info);
+	if (err < 0) {
 		LOG("[alsa] missing control '%s': %s", name, snd_strerror(err));
 		return;
 	}
@@ -170,7 +171,8 @@ static void set_mixer_ctrl(snd_ctl_t *ctl, const char *name, long val_int,
 		return;
 	}
 
-	if ((err = snd_ctl_elem_write(ctl, val)) < 0)
+	err = snd_ctl_elem_write(ctl, val);
+	if (err < 0)
 		LOG("[alsa] write '%s' failed: %s", name, snd_strerror(err));
 }
 
@@ -313,7 +315,9 @@ static void pipewire_set_defaults(enum hfp_output_mode mode)
 	const char *sink = (mode == OUTPUT_HEADPHONES) ? PW_HPH_SINK : PW_DEFAULT_SINK;
 	const char *const prof_cmd[] = { "pactl", "set-card-profile", PW_CARD, prof, NULL };
 	const char *const sink_cmd[] = { "pactl", "set-default-sink", sink, NULL };
-	static const char *const src_cmd[] = { "pactl", "set-default-source", PW_DEFAULT_SOURCE, NULL };
+	static const char *const src_cmd[] = {
+		"pactl", "set-default-source", PW_DEFAULT_SOURCE, NULL,
+	};
 
 	if (!pulse_socket_alive())
 		return;
@@ -416,6 +420,28 @@ static void apply_mic_mixers(snd_ctl_t *ctl, const struct alsa_bridge_cfg *cfg)
 			  hfp_vol_to_wcd(cfg->vgm_level));
 }
 
+static void apply_output_volume(snd_ctl_t *ctl, const struct alsa_bridge_cfg *cfg)
+{
+	long dig_vol = hfp_vol_to_wcd(cfg->vgs_level);
+
+	if (cfg->output_mode == OUTPUT_SPEAKER) {
+		set_mixer_ctrl(ctl, "RX3 Digital Volume", dig_vol, NULL);
+	} else if (cfg->output_mode == OUTPUT_HEADPHONES) {
+		set_mixer_ctrl(ctl, "RX1 Digital Volume", dig_vol, NULL);
+		set_mixer_ctrl(ctl, "RX2 Digital Volume", dig_vol, NULL);
+	} else {
+		set_mixer_ctrl(ctl, "RX1 Digital Volume", dig_vol, NULL);
+	}
+}
+
+static void apply_mic_volume(snd_ctl_t *ctl, const struct alsa_bridge_cfg *cfg)
+{
+	long dig_vol = hfp_vol_to_wcd(cfg->vgm_level);
+
+	set_mixer_ctrl(ctl, "TX1 Digital Volume", dig_vol, NULL);
+	set_mixer_ctrl(ctl, "TX2 Digital Volume", dig_vol, NULL);
+}
+
 static void configure_call_mixers(const struct alsa_bridge *br, bool active)
 {
 	static const struct mixer_entry route_on[] = {
@@ -439,7 +465,8 @@ static void configure_call_mixers(const struct alsa_bridge *br, bool active)
 	int err;
 
 	snprintf(ctl_name, sizeof(ctl_name), "hw:%d", br->devs.card);
-	if ((err = snd_ctl_open(&ctl, ctl_name, 0)) < 0) {
+	err = snd_ctl_open(&ctl, ctl_name, 0);
+	if (err < 0) {
 		LOG("[alsa] open ctl %s failed: %s", ctl_name, snd_strerror(err));
 		return;
 	}
@@ -528,18 +555,28 @@ static int pcm_write_silence(struct alsa_bridge *br, snd_pcm_t *pcm,
 			     unsigned int ch, snd_pcm_uframes_t frames)
 {
 	static const int16_t zeros[HFP_FRAME_SAMPLES * 2];
+	int timeouts = 0;
 
 	if (ch > 2)
 		return -EINVAL;
 	while (frames > 0 && !br->stop_req) {
-		snd_pcm_uframes_t chunk = frames < HFP_FRAME_SAMPLES ? frames : HFP_FRAME_SAMPLES;
+		snd_pcm_uframes_t chunk =
+			frames < HFP_FRAME_SAMPLES ? frames : HFP_FRAME_SAMPLES;
 		snd_pcm_sframes_t n = snd_pcm_writei(pcm, zeros, chunk);
-		if (n > 0)
+
+		if (n > 0) {
 			frames -= (snd_pcm_uframes_t)n;
-		else if (n == -EAGAIN)
-			snd_pcm_wait(pcm, 100);
-		else
+			timeouts = 0;
+		} else if (n == -EAGAIN) {
+			int w = snd_pcm_wait(pcm, 100);
+
+			if (w < 0 && w != -EAGAIN)
+				return w;
+			if (w == 0 && ++timeouts >= 20)
+				return -ETIMEDOUT;
+		} else {
 			return (int)n;
+		}
 	}
 	return 0;
 }
@@ -563,6 +600,7 @@ static int pcm_xfer(struct alsa_bridge *br, snd_pcm_t *pcm, int16_t *buf,
 		}
 		if (n == -EAGAIN) {
 			int w = snd_pcm_wait(pcm, 100);
+
 			if (w < 0 && w != -EAGAIN)
 				err = w;
 		} else if (n < 0) {
@@ -580,8 +618,12 @@ static int pcm_xfer(struct alsa_bridge *br, snd_pcm_t *pcm, int16_t *buf,
 			return -1;
 		}
 		/* Restart playback with a full cushion, not a single period */
-		if (is_write)
-			pcm_write_silence(br, pcm, ch, PLAY_PREFILL_SAMPLES);
+		if (is_write &&
+		    pcm_write_silence(br, pcm, ch, PLAY_PREFILL_SAMPLES) < 0) {
+			if (!br->stop_req)
+				br->failed = true;
+			return -1;
+		}
 	}
 	return br->stop_req ? -1 : 0;
 }
@@ -662,6 +704,26 @@ static void aec_feed_playback(struct alsa_bridge *br, const int16_t *in,
 	}
 }
 
+/* Track queued playback; SCO and MI2S clocks are not locked */
+static void update_drift_adj(snd_pcm_t *pcm, snd_pcm_uframes_t buf_sz,
+			     float *fill_avg, int *adj)
+{
+	snd_pcm_sframes_t avail = snd_pcm_avail(pcm);
+
+	if (avail < 0 || (snd_pcm_uframes_t)avail > buf_sz)
+		return;
+
+	*fill_avg += ((float)(buf_sz - (snd_pcm_uframes_t)avail) - *fill_avg) /
+		     16.0f;
+	if (*adj == 0 && *fill_avg < DRIFT_LO_SAMPLES)
+		*adj = 1;
+	else if (*adj == 0 && *fill_avg > DRIFT_HI_SAMPLES)
+		*adj = -1;
+	else if ((*adj > 0 && *fill_avg >= DRIFT_TARGET_SAMPLES) ||
+		 (*adj < 0 && *fill_avg <= DRIFT_TARGET_SAMPLES))
+		*adj = 0;
+}
+
 static void *downlink_worker(void *arg)
 {
 	struct alsa_bridge *br = arg;
@@ -689,7 +751,6 @@ static void *downlink_worker(void *arg)
 	while (!br->stop_req) {
 		struct alsa_bridge_cfg cfg;
 		snd_pcm_uframes_t n_out;
-		snd_pcm_sframes_t avail;
 
 		if (pcm_xfer(br, br->cap_sco, buf, HFP_FRAME_SAMPLES, 1, false,
 			     "dl_cap") < 0)
@@ -718,20 +779,7 @@ static void *downlink_worker(void *arg)
 		else
 			ref_fill = 0;
 
-		/* Track queued playback; SCO and MI2S clocks are not locked */
-		avail = snd_pcm_avail(br->play_spk);
-		if (avail >= 0 && (snd_pcm_uframes_t)avail <= play_buf) {
-			float fill = (float)(play_buf - (snd_pcm_uframes_t)avail);
-
-			fill_avg += (fill - fill_avg) / 16.0f;
-			if (adj == 0 && fill_avg < DRIFT_LO_SAMPLES)
-				adj = 1;
-			else if (adj == 0 && fill_avg > DRIFT_HI_SAMPLES)
-				adj = -1;
-			else if ((adj > 0 && fill_avg >= DRIFT_TARGET_SAMPLES) ||
-				 (adj < 0 && fill_avg <= DRIFT_TARGET_SAMPLES))
-				adj = 0;
-		}
+		update_drift_adj(br->play_spk, play_buf, &fill_avg, &adj);
 	}
 	return NULL;
 }
@@ -740,6 +788,8 @@ static void dual_mic_nc_process(struct alsa_bridge *br, const int16_t *pri,
 				const int16_t *ref_mic, int16_t *out)
 {
 	double sum_pri = 0.0, sum_ref = 0.0;
+	float norm = 0.0f;
+	const float *hist;
 	bool adapt = false;
 
 	for (int i = 0; i < HFP_FRAME_SAMPLES; i++) {
@@ -795,10 +845,9 @@ static void dual_mic_nc_process(struct alsa_bridge *br, const int16_t *pri,
 	}
 
 	/* Refresh running energy once per 20 ms frame to prevent float drift */
-	float norm = 0.0f;
-	const float *h = &br->nlms_hist[br->nlms_pos];
+	hist = &br->nlms_hist[br->nlms_pos];
 	for (int k = 0; k < NLMS_TAPS; k++)
-		norm += h[k] * h[k];
+		norm += hist[k] * hist[k];
 	br->nlms_norm = norm;
 }
 
@@ -814,7 +863,7 @@ static void *uplink_worker(void *arg)
 	snd_pcm_uframes_t sco_buf = HFP_BUFFER_SAMPLES, sco_period = HFP_FRAME_SAMPLES;
 	float fill_avg = DRIFT_TARGET_SAMPLES;
 	int adj = 0;
-	int aec_prev = -1;
+	int aec_prev = -1, prev_pri_ch = -1;
 	bool verbose;
 
 	/* verbose is fixed at bridge creation; read it once like the downlink */
@@ -830,7 +879,6 @@ static void *uplink_worker(void *arg)
 	while (!br->stop_req) {
 		struct alsa_bridge_cfg cfg;
 		snd_pcm_uframes_t n_out;
-		snd_pcm_sframes_t avail;
 		int pri_ch;
 		bool aec_on;
 
@@ -848,21 +896,30 @@ static void *uplink_worker(void *arg)
 		}
 
 		aec_on = cfg.enable_aec && br->echo && br->echo_ref;
-		if ((int)aec_on != aec_prev) {
-			/* Drop stale reference frames when AEC is (re-)enabled, and
-			 * stop the preprocessor using a stale residual-echo estimate
-			 * while it is off. */
+		if ((int)aec_on != aec_prev || pri_ch != prev_pri_ch) {
+			/*
+			 * Drop stale echo/NLMS state when AEC is (re-)enabled or
+			 * the primary mic channel swaps, and clear the preprocessor
+			 * echo pointer while AEC is off.
+			 */
 			if (aec_on) {
 				pthread_mutex_lock(&br->aec_lock);
 				speex_echo_state_reset(br->echo);
 				speex_echo_state_reset(br->echo_ref);
 				pthread_mutex_unlock(&br->aec_lock);
 			}
+			if (pri_ch != prev_pri_ch && prev_pri_ch >= 0) {
+				memset(br->nlms_w, 0, sizeof(br->nlms_w));
+				memset(br->nlms_hist, 0, sizeof(br->nlms_hist));
+				br->nlms_pos = 0;
+				br->nlms_norm = 0.0f;
+			}
 			if (br->prep)
 				speex_preprocess_ctl(br->prep,
 						     SPEEX_PREPROCESS_SET_ECHO_STATE,
 						     aec_on ? br->echo : NULL);
 			aec_prev = aec_on;
+			prev_pri_ch = pri_ch;
 		}
 
 		if (verbose) {
@@ -915,20 +972,7 @@ static void *uplink_worker(void *arg)
 			     "ul_play") < 0)
 			break;
 
-		/* Track queued playback; SCO and MI2S clocks are not locked */
-		avail = snd_pcm_avail(br->play_sco);
-		if (avail >= 0 && (snd_pcm_uframes_t)avail <= sco_buf) {
-			float fill = (float)(sco_buf - (snd_pcm_uframes_t)avail);
-
-			fill_avg += (fill - fill_avg) / 16.0f;
-			if (adj == 0 && fill_avg < DRIFT_LO_SAMPLES)
-				adj = 1;
-			else if (adj == 0 && fill_avg > DRIFT_HI_SAMPLES)
-				adj = -1;
-			else if ((adj > 0 && fill_avg >= DRIFT_TARGET_SAMPLES) ||
-				 (adj < 0 && fill_avg <= DRIFT_TARGET_SAMPLES))
-				adj = 0;
-		}
+		update_drift_adj(br->play_sco, sco_buf, &fill_avg, &adj);
 	}
 	return NULL;
 }
@@ -1066,10 +1110,12 @@ void alsa_bridge_stop(struct alsa_bridge *br)
 	pcms[1] = &br->play_spk;
 	pcms[2] = &br->cap_mic;
 	pcms[3] = &br->play_sco;
-	/* snd_pcm_drop() from the main thread while the uplink/downlink workers
-	 * share the same PCM handles. Safe with the "hw" plugin, because the
-	 * kernel serialises the ioctls; do not switch to "plughw:" plugin PCMs
-	 * without revisiting this. */
+	/*
+	 * snd_pcm_drop() runs from the main thread while the uplink/downlink
+	 * workers share the same PCM handles. Safe with the "hw" plugin,
+	 * because the kernel serialises the ioctls; do not switch to "plughw:"
+	 * plugin PCMs without revisiting this.
+	 */
 	for (size_t i = 0; i < ARRAY_SIZE(pcms); i++) {
 		if (*pcms[i])
 			snd_pcm_drop(*pcms[i]);
@@ -1121,8 +1167,9 @@ bool alsa_bridge_failed(const struct alsa_bridge *br)
 	return br && br->failed;
 }
 
-static void refresh_active_mixers(struct alsa_bridge *br,
-				  const struct alsa_bridge_cfg *cfg)
+static void with_active_ctl(struct alsa_bridge *br,
+			    void (*fn)(snd_ctl_t *, const struct alsa_bridge_cfg *),
+			    const struct alsa_bridge_cfg *cfg)
 {
 	char ctl_name[32];
 	snd_ctl_t *ctl = NULL;
@@ -1131,11 +1178,11 @@ static void refresh_active_mixers(struct alsa_bridge *br,
 		return;
 	snprintf(ctl_name, sizeof(ctl_name), "hw:%d", br->devs.card);
 	if (snd_ctl_open(&ctl, ctl_name, 0) == 0) {
-		/* cfg was copied under cfg_lock by the caller; the mixer ioctls
-		 * run without the lock held, so they don't stall the uplink's
-		 * per-frame cfg read. */
-		apply_output_mixers(ctl, cfg);
-		apply_mic_mixers(ctl, cfg);
+		/*
+		 * cfg was copied under cfg_lock by the caller; mixer ioctls run
+		 * without the lock held so they do not stall the uplink worker.
+		 */
+		fn(ctl, cfg);
 		snd_ctl_close(ctl);
 	}
 }
@@ -1150,9 +1197,9 @@ void alsa_bridge_set_output_mode(struct alsa_bridge *br, enum hfp_output_mode mo
 	pthread_mutex_lock(&br->cfg_lock);
 	br->cfg.output_mode = mode;
 	running = br->running;
-	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
+	cfg = br->cfg;
 	pthread_mutex_unlock(&br->cfg_lock);
-	refresh_active_mixers(br, &cfg);
+	with_active_ctl(br, apply_output_mixers, &cfg);
 
 	if (!running)
 		pipewire_set_defaults(mode);
@@ -1160,15 +1207,11 @@ void alsa_bridge_set_output_mode(struct alsa_bridge *br, enum hfp_output_mode mo
 
 void alsa_bridge_set_mic_source(struct alsa_bridge *br, enum hfp_mic_source mic)
 {
-	struct alsa_bridge_cfg cfg;
-
 	if (!br)
 		return;
 	pthread_mutex_lock(&br->cfg_lock);
 	br->cfg.mic_source = mic;
-	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
 	pthread_mutex_unlock(&br->cfg_lock);
-	refresh_active_mixers(br, &cfg);
 }
 
 void alsa_bridge_set_vgs(struct alsa_bridge *br, int vgs)
@@ -1179,9 +1222,9 @@ void alsa_bridge_set_vgs(struct alsa_bridge *br, int vgs)
 		return;
 	pthread_mutex_lock(&br->cfg_lock);
 	br->cfg.vgs_level = clamp_hfp_volume(vgs);
-	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
+	cfg = br->cfg;
 	pthread_mutex_unlock(&br->cfg_lock);
-	refresh_active_mixers(br, &cfg);
+	with_active_ctl(br, apply_output_volume, &cfg);
 }
 
 void alsa_bridge_set_vgm(struct alsa_bridge *br, int vgm)
@@ -1192,9 +1235,9 @@ void alsa_bridge_set_vgm(struct alsa_bridge *br, int vgm)
 		return;
 	pthread_mutex_lock(&br->cfg_lock);
 	br->cfg.vgm_level = clamp_hfp_volume(vgm);
-	cfg = br->cfg; /* snapshot; mixer ioctls run outside cfg_lock below */
+	cfg = br->cfg;
 	pthread_mutex_unlock(&br->cfg_lock);
-	refresh_active_mixers(br, &cfg);
+	with_active_ctl(br, apply_mic_volume, &cfg);
 }
 
 void alsa_bridge_set_mute(struct alsa_bridge *br, bool muted)

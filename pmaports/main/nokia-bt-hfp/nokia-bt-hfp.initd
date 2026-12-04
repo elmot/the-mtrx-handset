@@ -8,7 +8,7 @@ _hfp_user="$(awk -F: '$3 == 10000 { print $1; exit }' /etc/passwd)"
 command_user="${_hfp_user:-root}"
 supervisor=supervise-daemon
 # uid 10000 cannot take SCHED_FIFO without a raised RLIMIT_RTPRIO; the
-# uplink/downlink workers both call set_thread_rt(…, 20).
+# uplink/downlink workers both call set_thread_rt(..., 20).
 rc_ulimit="-r 20"
 respawn_delay=2
 respawn_max=0

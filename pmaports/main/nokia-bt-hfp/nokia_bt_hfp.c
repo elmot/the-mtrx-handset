@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
 #include "alsa_bridge.h"
 
-#include <errno.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
@@ -37,6 +37,13 @@ struct bt_sockaddr_sco {
 #define PROFILE_OBJ_PATH "/org/nokia/BtHfpProfile"
 #define AT_QUEUE_SIZE 24
 #define BRIDGE_MAX_RESTARTS 3
+#define RING_EXPIRE_SECONDS 8
+
+/* HFP 1.7 +BRSF / AT+BRSF and SDP feature bitmasks */
+#define AG_FEAT_3WAY		(1U << 0)
+#define AG_FEAT_CODEC_NEG	(1U << 9)
+#define HF_BRSF_FEATURES	183 /* EC/NR | 3-way | CLIP | Vol | EnhCallStat | CodecNeg */
+#define HF_SDP_FEATURES		0x0017 /* EC/NR | 3-way | CLIP | Vol (CVSD-only, no WBS) */
 
 #define LOG(fmt, ...) fprintf(stderr, fmt "\n", ##__VA_ARGS__)
 
@@ -113,6 +120,7 @@ struct hfp_app {
 
 	int rfcomm_fd;
 	guint rfcomm_watch_id;
+	guint rfcomm_tx_watch_id;
 	char device_path[256];
 	char peer_addr[32];
 	char rx_buf[2048];
@@ -123,8 +131,12 @@ struct hfp_app {
 	int at_tail;
 	bool at_inflight;
 	char at_current[128];
+	char at_wire[140];
+	size_t at_tx_len;
+	size_t at_tx_off;
 	guint at_timeout_id;
 	gint64 at_timeout_us;
+	guint ring_timeout_id;
 
 	unsigned int ag_features;
 	bool slc_ready;
@@ -254,12 +266,43 @@ static void run_call_hook(struct hfp_app *app, const char *event)
 }
 
 static void close_rfcomm(struct hfp_app *app);
+static guint watch_fd(int fd, GIOCondition cond, GIOFunc cb, gpointer data);
+static gboolean on_rfcomm_tx_ready(GIOChannel *src, GIOCondition cond,
+				   gpointer user_data);
+
+static void cancel_ring_timeout(struct hfp_app *app)
+{
+	if (app->ring_timeout_id) {
+		g_source_remove(app->ring_timeout_id);
+		app->ring_timeout_id = 0;
+	}
+}
+
+static gboolean on_ring_timeout(gpointer user_data)
+{
+	struct hfp_app *app = user_data;
+
+	app->ring_timeout_id = 0;
+	if (app->val_call == HFP_CALL_IDLE &&
+	    app->val_callsetup == HFP_CALLSETUP_INCOMING) {
+		app->val_callsetup = HFP_CALLSETUP_IDLE;
+		app->caller_id[0] = '\0';
+		run_call_hook(app, "ended");
+	}
+	return G_SOURCE_REMOVE;
+}
 
 static gboolean on_at_timeout(gpointer user_data)
 {
 	struct hfp_app *app = user_data;
 
 	app->at_timeout_id = 0;
+	if (app->rfcomm_tx_watch_id) {
+		g_source_remove(app->rfcomm_tx_watch_id);
+		app->rfcomm_tx_watch_id = 0;
+	}
+	app->at_tx_len = 0;
+	app->at_tx_off = 0;
 	if (app->at_inflight) {
 		LOG("[hfp] AT timeout waiting for response to: %s", app->at_current);
 		app->at_inflight = false;
@@ -274,12 +317,53 @@ static gboolean on_at_timeout(gpointer user_data)
 	return G_SOURCE_REMOVE;
 }
 
+static void flush_at_tx(struct hfp_app *app)
+{
+	while (app->at_tx_off < app->at_tx_len && app->rfcomm_fd >= 0) {
+		ssize_t w = write(app->rfcomm_fd,
+				  app->at_wire + app->at_tx_off,
+				  app->at_tx_len - app->at_tx_off);
+		if (w > 0) {
+			app->at_tx_off += (size_t)w;
+			continue;
+		}
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			if (!app->rfcomm_tx_watch_id)
+				app->rfcomm_tx_watch_id = watch_fd(
+					app->rfcomm_fd,
+					G_IO_OUT | G_IO_ERR | G_IO_HUP | G_IO_NVAL,
+					on_rfcomm_tx_ready, app);
+			return;
+		}
+		LOG("[hfp] RFCOMM write '%s' failed: %s", app->at_current,
+		    w < 0 ? strerror(errno) : "zero write");
+		app->at_tx_len = 0;
+		app->at_tx_off = 0;
+		break;
+	}
+	if (app->rfcomm_tx_watch_id) {
+		g_source_remove(app->rfcomm_tx_watch_id);
+		app->rfcomm_tx_watch_id = 0;
+	}
+}
+
+static gboolean on_rfcomm_tx_ready(GIOChannel *src, GIOCondition cond,
+				   gpointer user_data)
+{
+	struct hfp_app *app = user_data;
+	(void)src;
+
+	app->rfcomm_tx_watch_id = 0;
+	if (cond & (G_IO_ERR | G_IO_HUP | G_IO_NVAL))
+		return G_SOURCE_REMOVE;
+	flush_at_tx(app);
+	return G_SOURCE_REMOVE;
+}
+
 static void pump_at_queue(struct hfp_app *app)
 {
-	char wire[140];
-	size_t len;
-	ssize_t w;
-
 	if (app->rfcomm_fd < 0 || app->at_inflight || app->at_head == app->at_tail)
 		return;
 
@@ -287,20 +371,19 @@ static void pump_at_queue(struct hfp_app *app)
 		 app->at_queue[app->at_head]);
 	app->at_head = (app->at_head + 1) % AT_QUEUE_SIZE;
 
-	len = (size_t)snprintf(wire, sizeof(wire), "%s\r", app->at_current);
-	do {
-		w = write(app->rfcomm_fd, wire, len);
-	} while (w < 0 && errno == EINTR);
-	if (w != (ssize_t)len)
-		LOG("[hfp] RFCOMM write '%s' failed: %s", app->at_current,
-		    w < 0 ? strerror(errno) : "short write");
+	app->at_tx_len = (size_t)snprintf(app->at_wire, sizeof(app->at_wire),
+					  "%s\r", app->at_current);
+	if (app->at_tx_len >= sizeof(app->at_wire))
+		app->at_tx_len = sizeof(app->at_wire) - 1;
+	app->at_tx_off = 0;
 
-	/* Arm the timeout even on failure so the queue keeps draining */
+	/* Arm the timeout before flushing so stalled TX still recovers */
 	app->at_inflight = true;
 	if (app->at_timeout_id)
 		g_source_remove(app->at_timeout_id);
 	app->at_timeout_id = g_timeout_add_seconds(3, on_at_timeout, app);
 	LOG("[hfp TX] %s", app->at_current);
+	flush_at_tx(app);
 }
 
 static void queue_at(struct hfp_app *app, const char *cmd)
@@ -363,6 +446,8 @@ static void apply_indicator(struct hfp_app *app, int idx, int val)
 			return;
 		app->val_call = (enum hfp_call_state)val;
 		if (val == HFP_CALL_ACTIVE && prev == HFP_CALL_IDLE) {
+			cancel_ring_timeout(app);
+			app->val_callsetup = HFP_CALLSETUP_IDLE;
 			run_call_hook(app, "active");
 		} else if (val == HFP_CALL_IDLE && prev == HFP_CALL_ACTIVE) {
 			app->caller_id[0] = '\0';
@@ -373,6 +458,7 @@ static void apply_indicator(struct hfp_app *app, int idx, int val)
 
 		if (val < HFP_CALLSETUP_IDLE || val > HFP_CALLSETUP_ALERTING)
 			return;
+		cancel_ring_timeout(app);
 		app->val_callsetup = (enum hfp_callsetup_state)val;
 		if (val == HFP_CALLSETUP_INCOMING && prev != HFP_CALLSETUP_INCOMING) {
 			run_call_hook(app, "incoming");
@@ -391,6 +477,29 @@ static void apply_indicator(struct hfp_app *app, int idx, int val)
 	}
 }
 
+static bool parse_ciev_pair(const char *s, int *idx, int *val)
+{
+	char *end;
+	long a, b;
+
+	errno = 0;
+	a = strtol(s, &end, 10);
+	if (end == s || errno == ERANGE || a < 0 || a > 255)
+		return false;
+	while (*end == ' ')
+		end++;
+	if (*end != ',')
+		return false;
+	s = end + 1;
+	errno = 0;
+	b = strtol(s, &end, 10);
+	if (end == s || errno == ERANGE || b < 0 || b > 255)
+		return false;
+	*idx = (int)a;
+	*val = (int)b;
+	return true;
+}
+
 static void handle_at_line(struct hfp_app *app, const char *line)
 {
 	if (!line[0])
@@ -401,9 +510,10 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 		app->ag_features = (unsigned int)strtoul(line + 6, NULL, 10);
 		LOG("[hfp] AG features=0x%x (codec_neg=%d)",
 		    app->ag_features,
-		    (app->ag_features & (1U << 9)) ? 1 : 0);
+		    (app->ag_features & AG_FEAT_CODEC_NEG) ? 1 : 0);
 	} else if (strncmp(line, "+CIND:", 6) == 0) {
 		const char *rest = line + 6;
+
 		while (*rest == ' ')
 			rest++;
 		if (strchr(rest, '(')) {
@@ -415,33 +525,47 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 
 			while (*p) {
 				long v = strtol(p, &end, 10);
+
 				if (end == p)
 					break;
-				apply_indicator(app, idx++, (int)v);
+				if (v >= 0 && v <= 255)
+					apply_indicator(app, idx, (int)v);
+				idx++;
 				p = end;
 				while (*p == ',' || *p == ' ')
 					p++;
 			}
 		}
 	} else if (strncmp(line, "+CIEV:", 6) == 0) {
-		int idx = 0, val = 0;
-		if (sscanf(line + 6, " %d , %d", &idx, &val) == 2)
+		int idx, val;
+
+		if (parse_ciev_pair(line + 6, &idx, &val))
 			apply_indicator(app, idx, val);
 	} else if (strncmp(line, "+BCS:", 5) == 0) {
+		char *end;
+		long codec;
+
+		errno = 0;
+		codec = strtol(line + 5, &end, 10);
 		/* Only CVSD (1) is usable over INT_BT_SCO 8 kHz; re-advertise otherwise */
-		queue_at(app, atoi(line + 5) == 1 ? "AT+BCS=1" : "AT+BAC=1");
+		queue_at(app, (end != line + 5 && errno == 0 && codec == 1)
+				      ? "AT+BCS=1" : "AT+BAC=1");
 	} else if (strncmp(line, "+CLIP:", 6) == 0) {
 		const char *q1 = strchr(line + 6, '"');
 		const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+
 		if (q1 && q2 && q2 > q1 + 1) {
 			const char *src = q1 + 1;
 			size_t n = (size_t)(q2 - q1 - 1);
 			size_t i, j = 0;
+
 			if (n >= sizeof(app->caller_id))
 				n = sizeof(app->caller_id) - 1;
 			for (i = 0; i < n && j < sizeof(app->caller_id) - 1; i++) {
 				char c = src[i];
-				if ((c >= '0' && c <= '9') || c == '+' || c == '*' || c == '#')
+
+				if ((c >= '0' && c <= '9') || c == '+' ||
+				    c == '*' || c == '#')
 					app->caller_id[j++] = c;
 			}
 			app->caller_id[j] = '\0';
@@ -449,20 +573,29 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 		}
 	} else if (strncmp(line, "+VGS:", 5) == 0) {
 		int volume;
+
 		if (parse_hfp_volume(line + 5, &volume)) {
 			alsa_bridge_set_vgs(app->bridge, volume);
 			emit_audio_state(app);
 		}
 	} else if (strncmp(line, "+VGM:", 5) == 0) {
 		int volume;
+
 		if (parse_hfp_volume(line + 5, &volume)) {
 			alsa_bridge_set_vgm(app->bridge, volume);
 			emit_audio_state(app);
 		}
 	} else if (strcmp(line, "RING") == 0) {
-		if (app->val_call == HFP_CALL_IDLE &&
-		    app->val_callsetup == HFP_CALLSETUP_IDLE)
-			app->val_callsetup = HFP_CALLSETUP_INCOMING;
+		if (app->val_call == HFP_CALL_IDLE) {
+			if (app->val_callsetup == HFP_CALLSETUP_IDLE)
+				app->val_callsetup = HFP_CALLSETUP_INCOMING;
+			/* Expire RING state if the AG omits +CIEV callsetup */
+			if (app->cind.callsetup == 0) {
+				cancel_ring_timeout(app);
+				app->ring_timeout_id = g_timeout_add_seconds(
+					RING_EXPIRE_SECONDS, on_ring_timeout, app);
+			}
+		}
 		run_call_hook(app, "ring");
 	} else if (strcmp(line, "OK") == 0 || strcmp(line, "ERROR") == 0 ||
 		   strncmp(line, "+CME ERROR:", 11) == 0) {
@@ -475,6 +608,9 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 		if (app->at_inflight) {
 			app->at_timeout_us = 0;
 			if (strncmp(app->at_current, "AT+BRSF=", 8) == 0) {
+				struct alsa_bridge_cfg cfg;
+				char at[32];
+
 				if (!ok) {
 					LOG("[hfp] AT+BRSF rejected (%s), dropping RFCOMM",
 					    line);
@@ -482,16 +618,13 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 					close_rfcomm(app);
 					return;
 				}
-				struct alsa_bridge_cfg cfg;
-				char at[32];
-
 				alsa_bridge_get_cfg(app->bridge, &cfg);
-				if (app->ag_features & (1U << 9))
+				if (app->ag_features & AG_FEAT_CODEC_NEG)
 					queue_at(app, "AT+BAC=1");
 				queue_at(app, "AT+CIND=?");
 				queue_at(app, "AT+CIND?");
 				queue_at(app, "AT+CMER=3,0,0,1");
-				if (app->ag_features & (1U << 0))
+				if (app->ag_features & AG_FEAT_3WAY)
 					queue_at(app, "AT+CHLD=?");
 				queue_at(app, "AT+CLIP=1");
 				queue_at(app, "AT+CMEE=1");
@@ -499,13 +632,24 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 				queue_at(app, at);
 				snprintf(at, sizeof(at), "AT+VGM=%d", cfg.vgm_level);
 				queue_at(app, at);
-			} else if (strncmp(app->at_current, "AT+CMER=", 8) == 0 && ok &&
-				   !(app->ag_features & (1U << 0))) {
-				app->slc_ready = true;
-				LOG("[hfp] SLC established");
-				emit_hfp_state(app);
-			} else if (strcmp(app->at_current, "AT+CHLD=?") == 0 && ok &&
+			} else if (strncmp(app->at_current, "AT+CMER=", 8) == 0) {
+				if (!ok) {
+					LOG("[hfp] AT+CMER rejected (%s), dropping RFCOMM",
+					    line);
+					app->at_inflight = false;
+					close_rfcomm(app);
+					return;
+				}
+				if (!(app->ag_features & AG_FEAT_3WAY)) {
+					app->slc_ready = true;
+					LOG("[hfp] SLC established");
+					emit_hfp_state(app);
+				}
+			} else if (strcmp(app->at_current, "AT+CHLD=?") == 0 &&
 				   !app->slc_ready) {
+				if (!ok)
+					LOG("[hfp] AT+CHLD=? returned %s, continuing",
+					    line);
 				app->slc_ready = true;
 				LOG("[hfp] SLC established");
 				emit_hfp_state(app);
@@ -552,9 +696,14 @@ static void close_sco(struct hfp_app *app)
 static void close_rfcomm(struct hfp_app *app)
 {
 	close_sco(app);
+	cancel_ring_timeout(app);
 	if (app->at_timeout_id) {
 		g_source_remove(app->at_timeout_id);
 		app->at_timeout_id = 0;
+	}
+	if (app->rfcomm_tx_watch_id) {
+		g_source_remove(app->rfcomm_tx_watch_id);
+		app->rfcomm_tx_watch_id = 0;
 	}
 	if (app->rfcomm_watch_id) {
 		g_source_remove(app->rfcomm_watch_id);
@@ -568,6 +717,8 @@ static void close_rfcomm(struct hfp_app *app)
 	app->at_head = app->at_tail = 0;
 	app->at_inflight = false;
 	app->at_current[0] = '\0';
+	app->at_tx_len = 0;
+	app->at_tx_off = 0;
 	app->at_timeout_us = 0;
 	app->ag_features = 0;
 	app->slc_ready = false;
@@ -590,8 +741,11 @@ static gboolean on_rfcomm_io(GIOChannel *src, GIOCondition cond, gpointer user_d
 	int fd = g_io_channel_unix_get_fd(src);
 
 	if (cond & G_IO_IN) {
-		ssize_t n = read(fd, app->rx_buf + app->rx_len,
-				 sizeof(app->rx_buf) - 1 - app->rx_len);
+		size_t start = 0;
+		ssize_t n;
+
+		n = read(fd, app->rx_buf + app->rx_len,
+			 sizeof(app->rx_buf) - 1 - app->rx_len);
 		if (n <= 0) {
 			if (n < 0 && (errno == EAGAIN || errno == EINTR))
 				goto check_hup;
@@ -603,7 +757,6 @@ static gboolean on_rfcomm_io(GIOChannel *src, GIOCondition cond, gpointer user_d
 		app->rx_len += (size_t)n;
 		app->rx_buf[app->rx_len] = '\0';
 
-		size_t start = 0;
 		for (size_t i = 0; i < app->rx_len; i++) {
 			if (app->rx_buf[i] == '\r' || app->rx_buf[i] == '\n') {
 				app->rx_buf[i] = '\0';
@@ -617,6 +770,7 @@ static gboolean on_rfcomm_io(GIOChannel *src, GIOCondition cond, gpointer user_d
 		}
 		if (start > 0) {
 			size_t rem = app->rx_len - start;
+
 			memmove(app->rx_buf, app->rx_buf + start, rem);
 			app->rx_len = rem;
 		} else if (app->rx_len >= sizeof(app->rx_buf) - 1) {
@@ -771,8 +925,8 @@ static void extract_mac_from_dev_path(const char *path, char *out, size_t sz)
 		return;
 	}
 	p += 4;
-	while (*p && i + 1 < sz) {
-		out[i++] = (*p == '_') ? ':' : *p;
+	while (*p && *p != '/' && i + 1 < sz) {
+		out[i++] = (*p == '_') ? ':' : (char)toupper((unsigned char)*p);
 		p++;
 	}
 	out[i] = '\0';
@@ -823,6 +977,7 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 		GDBusMessage *msg = g_dbus_method_invocation_get_message(invocation);
 		GUnixFDList *fd_list = g_dbus_message_get_unix_fd_list(msg);
 		GError *err = NULL;
+		char brsf[32];
 		int fd, flags;
 
 		g_variant_get(parameters, "(&oh@a{sv})", &dev, &fd_idx, &props);
@@ -858,7 +1013,8 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 		extract_mac_from_dev_path(app->device_path, app->peer_addr,
 					  sizeof(app->peer_addr));
 
-		if ((flags = fcntl(fd, F_GETFL, 0)) >= 0)
+		flags = fcntl(fd, F_GETFL, 0);
+		if (flags >= 0)
 			fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
 		app->rfcomm_watch_id = watch_fd(
@@ -870,13 +1026,14 @@ static void handle_profile_method(GDBusConnection *conn, const gchar *sender,
 		g_dbus_method_invocation_return_value(invocation, NULL);
 
 		/*
-		 * Initiate HFP 1.7 SLC: bits 0|1|2|4|5|7 = 183.
-		 * Codec negotiation (bit 7) is enabled so we can advertise CVSD-only
-		 * via AT+BAC=1, matching SDP Features=0x0017 (wideband omitted).
+		 * Initiate HFP 1.7 SLC. Codec negotiation (bit 7) is enabled in
+		 * HF_BRSF_FEATURES so we can advertise CVSD-only via AT+BAC=1,
+		 * matching HF_SDP_FEATURES (wideband omitted).
 		 */
 		emit_hfp_state(app);
 		emit_audio_state(app);
-		queue_at(app, "AT+BRSF=183");
+		snprintf(brsf, sizeof(brsf), "AT+BRSF=%d", HF_BRSF_FEATURES);
+		queue_at(app, brsf);
 	}
 }
 
@@ -892,7 +1049,7 @@ static void register_bluez_profile(struct hfp_app *app)
 	g_variant_builder_add(&b, "{sv}", "RequireAuthentication", g_variant_new_boolean(TRUE));
 	g_variant_builder_add(&b, "{sv}", "RequireAuthorization", g_variant_new_boolean(FALSE));
 	g_variant_builder_add(&b, "{sv}", "Version", g_variant_new_uint16(0x0107));
-	g_variant_builder_add(&b, "{sv}", "Features", g_variant_new_uint16(0x0017));
+	g_variant_builder_add(&b, "{sv}", "Features", g_variant_new_uint16(HF_SDP_FEATURES));
 
 	res = g_dbus_connection_call_sync(
 		app->sys_bus, "org.bluez", "/org/bluez",
@@ -943,15 +1100,19 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 		{ "sco-open", "AT+BCC" },
 	};
 	char cmd[256];
+	size_t cmd_len;
 	char *arg;
 	int idx;
 
 	snprintf(cmd, sizeof(cmd), "%s", cmdline);
 	cmd[strcspn(cmd, "\r\n")] = '\0';
+	cmd_len = strlen(cmd);
+	while (cmd_len > 0 && (cmd[cmd_len - 1] == ' ' || cmd[cmd_len - 1] == '\t'))
+		cmd[--cmd_len] = '\0';
 	arg = strchr(cmd, ' ');
 	if (arg) {
 		*arg++ = '\0';
-		while (*arg == ' ')
+		while (*arg == ' ' || *arg == '\t')
 			arg++;
 	}
 
@@ -975,9 +1136,9 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 
 	for (size_t i = 0; i < G_N_ELEMENTS(at_cmds); i++) {
 		if (strcmp(cmd, at_cmds[i].cmd) == 0) {
-			if (app->rfcomm_fd < 0)
+			if (app->rfcomm_fd < 0) {
 				snprintf(reply, reply_sz, "ERR not connected\n");
-			else {
+			} else {
 				queue_at(app, at_cmds[i].at);
 				snprintf(reply, reply_sz, "OK %s\n", at_cmds[i].at);
 			}
@@ -985,20 +1146,24 @@ static void handle_ctl_cmd(struct hfp_app *app, const char *cmdline, char *reply
 		}
 	}
 
-	if ((idx = lookup_name(output_names, G_N_ELEMENTS(output_names), cmd)) >= 0) {
+	idx = lookup_name(output_names, G_N_ELEMENTS(output_names), cmd);
+	if (idx >= 0) {
 		enum hfp_output_mode mode = (enum hfp_output_mode)idx;
+
 		if (mode != OUTPUT_HEADPHONES)
 			app->saved_output_mode = mode;
 		alsa_bridge_set_output_mode(app->bridge, mode);
 		emit_audio_state(app);
 		snprintf(reply, reply_sz, "OK %s\n", output_names[idx]);
 	} else if (strcmp(cmd, "dial") == 0 && arg && arg[0]) {
-		if (app->rfcomm_fd < 0)
+		if (app->rfcomm_fd < 0) {
 			snprintf(reply, reply_sz, "ERR not connected\n");
-		else if (arg[strspn(arg, "0123456789*#+")] != '\0' || strlen(arg) > 32)
+		} else if (arg[strspn(arg, "0123456789*#+")] != '\0' ||
+			   strlen(arg) > 32) {
 			snprintf(reply, reply_sz, "ERR invalid number\n");
-		else {
+		} else {
 			char at[64];
+
 			snprintf(at, sizeof(at), "ATD%s;", arg);
 			queue_at(app, at);
 			snprintf(reply, reply_sz, "OK %s\n", at);
@@ -1065,7 +1230,8 @@ static gboolean on_ctl_accept(GIOChannel *src, GIOCondition cond, gpointer user_
 	setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-	if ((n = read(cfd, buf, sizeof(buf) - 1)) > 0) {
+	n = read(cfd, buf, sizeof(buf) - 1);
+	if (n > 0) {
 		buf[n] = '\0';
 		handle_ctl_cmd(app, buf, reply, sizeof(reply));
 		(void)write(cfd, reply, strlen(reply));
