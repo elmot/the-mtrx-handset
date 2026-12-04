@@ -2,3 +2,4 @@
 venv
 .config/*
 activate.sh
+*.img

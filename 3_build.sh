@@ -27,13 +27,23 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+run_pmbootstrap() {
+    "$@"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "Error: pmbootstrap failed with exit code $rc" >&2
+        pmbootstrap shutdown || true
+        exit "$rc"
+    fi
+}
+
 . "$(dirname "$0")"/activate.sh || exit 1
 echo pmbootstrap version:
-pmbootstrap --version
-pmbootstrap build firmware-nokia-argon --arch=armv7
+pmbootstrap --version || exit $?
+run_pmbootstrap pmbootstrap build firmware-nokia-argon --arch=armv7
 if [ "$HAS_PASSWORD" -eq 1 ]; then
-    pmbootstrap install --password "$PASSWORD"
+    run_pmbootstrap pmbootstrap install --password "$PASSWORD"
 else
-    pmbootstrap install
+    run_pmbootstrap pmbootstrap install
 fi
-pmbootstrap shutdown
+pmbootstrap shutdown || exit $?
