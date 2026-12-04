@@ -1,5 +1,6 @@
 #!/bin/sh
 cd "$(dirname "$0")" || exit 1
+mkdir -p .config || exit 1
 echo Configure Python venv...
 python -m venv .venv
 cat > activate.sh <<EOF
