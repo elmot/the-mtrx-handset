@@ -149,6 +149,7 @@ struct hfp_app {
 	int jack_fd;
 	guint jack_watch_id;
 	enum hfp_output_mode saved_output_mode;
+	bool ring_routed_to_speaker;
 };
 
 static void pump_at_queue(struct hfp_app *app);
@@ -240,6 +241,35 @@ static void emit_audio_state(struct hfp_app *app)
 		NULL);
 }
 
+static void route_ring_to_speaker(struct hfp_app *app)
+{
+	struct alsa_bridge_cfg cfg;
+
+	alsa_bridge_get_cfg(app->bridge, &cfg);
+	if (cfg.output_mode == OUTPUT_EARPIECE) {
+		app->ring_routed_to_speaker = true;
+		alsa_bridge_set_output_mode(app->bridge, OUTPUT_SPEAKER);
+		emit_audio_state(app);
+		LOG("[audio] incoming ring -> output=speaker");
+	}
+}
+
+static void restore_ring_output(struct hfp_app *app)
+{
+	struct alsa_bridge_cfg cfg;
+
+	if (!app->ring_routed_to_speaker)
+		return;
+	app->ring_routed_to_speaker = false;
+	alsa_bridge_get_cfg(app->bridge, &cfg);
+	if (cfg.output_mode == OUTPUT_SPEAKER) {
+		alsa_bridge_set_output_mode(app->bridge, app->saved_output_mode);
+		emit_audio_state(app);
+		LOG("[audio] ring ended -> output=%s",
+		    output_names[app->saved_output_mode]);
+	}
+}
+
 static void run_call_hook(struct hfp_app *app, const char *event)
 {
 	const char *home = getenv("HOME");
@@ -287,6 +317,7 @@ static gboolean on_ring_timeout(gpointer user_data)
 	    app->val_callsetup == HFP_CALLSETUP_INCOMING) {
 		app->val_callsetup = HFP_CALLSETUP_IDLE;
 		app->caller_id[0] = '\0';
+		restore_ring_output(app);
 		run_call_hook(app, "ended");
 	}
 	return G_SOURCE_REMOVE;
@@ -448,6 +479,7 @@ static void apply_indicator(struct hfp_app *app, int idx, int val)
 		if (val == HFP_CALL_ACTIVE && prev == HFP_CALL_IDLE) {
 			cancel_ring_timeout(app);
 			app->val_callsetup = HFP_CALLSETUP_IDLE;
+			restore_ring_output(app);
 			run_call_hook(app, "active");
 		} else if (val == HFP_CALL_IDLE && prev == HFP_CALL_ACTIVE) {
 			app->caller_id[0] = '\0';
@@ -461,10 +493,13 @@ static void apply_indicator(struct hfp_app *app, int idx, int val)
 		cancel_ring_timeout(app);
 		app->val_callsetup = (enum hfp_callsetup_state)val;
 		if (val == HFP_CALLSETUP_INCOMING && prev != HFP_CALLSETUP_INCOMING) {
+			if (app->val_call == HFP_CALL_IDLE)
+				route_ring_to_speaker(app);
 			run_call_hook(app, "incoming");
 		} else if (val == HFP_CALLSETUP_IDLE && prev != HFP_CALLSETUP_IDLE &&
 			   app->val_call == HFP_CALL_IDLE) {
 			app->caller_id[0] = '\0';
+			restore_ring_output(app);
 			run_call_hook(app, "ended");
 		} else if (val >= HFP_CALLSETUP_DIALING &&
 			   prev < HFP_CALLSETUP_DIALING) {
@@ -587,8 +622,10 @@ static void handle_at_line(struct hfp_app *app, const char *line)
 		}
 	} else if (strcmp(line, "RING") == 0) {
 		if (app->val_call == HFP_CALL_IDLE) {
-			if (app->val_callsetup == HFP_CALLSETUP_IDLE)
+			if (app->val_callsetup == HFP_CALLSETUP_IDLE) {
 				app->val_callsetup = HFP_CALLSETUP_INCOMING;
+				route_ring_to_speaker(app);
+			}
 			/* Expire RING state if the AG omits +CIEV callsetup */
 			if (app->cind.callsetup == 0) {
 				cancel_ring_timeout(app);
@@ -726,6 +763,7 @@ static void close_rfcomm(struct hfp_app *app)
 	if (app->val_call == HFP_CALL_ACTIVE ||
 	    app->val_callsetup != HFP_CALLSETUP_IDLE) {
 		app->caller_id[0] = '\0';
+		restore_ring_output(app);
 		run_call_hook(app, "ended");
 	}
 	app->val_call = HFP_CALL_IDLE;
