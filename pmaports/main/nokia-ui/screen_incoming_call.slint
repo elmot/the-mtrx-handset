@@ -1,4 +1,4 @@
-import { Theme, StatusBar, SoftkeyBar } from "ui_common.slint";
+import { Theme, StatusBar, SoftkeyBar, InfoBox } from "ui_common.slint";
 
 // Screen 2: Incoming Call Screen (INCOMING_CALL)
 export component IncomingCallScreen inherits Rectangle {
@@ -16,7 +16,7 @@ export component IncomingCallScreen inherits Rectangle {
 
     VerticalLayout {
         StatusBar {
-            status-text: "INCOMING:";
+            status-text: "[INCOMING]";
             status-color: Theme.success;
             battery-percent: root.battery-percent;
             battery-charging: root.battery-charging;
@@ -29,28 +29,22 @@ export component IncomingCallScreen inherits Rectangle {
             VerticalLayout {
                 padding: 0;
                 alignment: center;
-				Image {
-					source: @image-url("incoming.png");
-				}
-                // Handset ring icon
-                Rectangle {
-                    height: 54px;
-                    border-radius: 8px;
-                    background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.border;
+
+                Image {
+                    source: @image-url("incoming.png");
+                }
+
+                InfoBox {
+                    height: 73px;
 
                     Text {
-                        width: 100%;
-                        height: 100%;
-                        text: root.caller-id != "" ? root.caller-id : "Unknown Caller";
+                        text: "Unknown";
                         color: Theme.text-primary;
                         font-size: 17px;
-                        font-weight: 700;
                         horizontal-alignment: center;
                         vertical-alignment: center;
-                        wrap: word-wrap;
                     }
+
                 }
             }
         }

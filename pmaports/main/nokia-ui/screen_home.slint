@@ -15,7 +15,7 @@ export component HomeScreen inherits Rectangle {
     in property <int> bt-signal: -60;
     in property <string> paired-device-name: "A neos mobile phone";
     in property <bool> slider-open: true;
-    in property <int> battery-percent: 26;
+    in property <int> battery-percent: 100;
     in property <bool> battery-charging: false;
     in property <string> status-banner: "";
 
@@ -33,9 +33,9 @@ export component HomeScreen inherits Rectangle {
     Text {
         text: battery-percent.to-fixed(0) + "%";
         color: battery-percent < 10 ? Theme.danger : battery-percent < 25 ? Theme.warning : Theme.primary-text;
-        font-weight: 800;
-        x: 80px;
-        y: 18px;
+        font-weight: 600;
+        x: 75px;
+        y: 19px;
     }
 
     if(battery-percent < 10 && ! battery-charging):
@@ -79,23 +79,24 @@ export component HomeScreen inherits Rectangle {
         stroke-width: 2px;
     }
 
+
+    for db_bar in clamp((100 + bt-signal) / 25 + 0.5,0,4): Rectangle {
+        private property <physical-length> vGap: (3 - db_bar) * 3px;
+        background: Theme.primary-text;
+        y: 18px + vGap;
+        x: 150px + db_bar * 4px;
+        height: 15px - vGap;
+        width: 3px;
+    }
     Text {
         private property <bool> paired: paired-device-name != "";
         text: paired ? paired-device-name : "---";
         y: 18px;
-        x: 150px;
+        x: 166px;
         width: 60px;
         font-weight: 800;
         overflow: elide;
         color: paired ? bt-connected ? Theme.primary-text : Theme.text-disabled : Theme.danger;
     }
 
-    for db_bar in clamp((100 + bt-signal) / 25 + 0.5,0,4): Rectangle {
-        private property <physical-length> vGap: (3 - db_bar) * 3px;
-        background: Theme.primary-text;
-        y: 18px + vGap;
-        x: 211px + db_bar * 4px;
-        height: 15px - vGap;
-        width: 3px;
-    }
 }

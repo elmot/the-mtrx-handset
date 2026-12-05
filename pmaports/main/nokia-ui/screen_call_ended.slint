@@ -1,6 +1,6 @@
-import { Theme, StatusBar, SoftkeyBar } from "ui_common.slint";
+import { Theme, StatusBar, SoftkeyBar, InfoBox } from "ui_common.slint";
 
-// Screen 4: Call Terminated Screen (CALL_TERMINATED)
+// Call Terminated Screen (CALL_TERMINATED)
 export component CallEndedScreen inherits Rectangle {
     in property <int> battery-percent: 85;
     in property <bool> battery-charging: false;
@@ -11,7 +11,7 @@ export component CallEndedScreen inherits Rectangle {
 
     VerticalLayout {
         StatusBar {
-            status-text: "CALL ENDED";
+            status-text: "[CARRIER LOST]";
             status-color: Theme.danger;
             battery-percent: root.battery-percent;
             battery-charging: root.battery-charging;
@@ -22,51 +22,47 @@ export component CallEndedScreen inherits Rectangle {
             vertical-stretch: 1;
 
             VerticalLayout {
-                padding: 16px;
-                spacing: 16px;
-                alignment: center;
+                InfoBox {
+                    padding-top: 26px;
+                    height: 120px;
 
-                HorizontalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 56px;
-                        height: 56px;
-                        border-radius: 28px;
-                        background: Theme.surface;
-                        border-width: 2px;
-                        border-color: Theme.danger;
+                    VerticalLayout {
+                        width: 90%;
+                        alignment: start;
 
-                        Path {
-                            x: 16px;
-                            y: 16px;
-                            width: 24px;
-                            height: 24px;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            commands: "M 5 5 L 19 19 M 19 5 L 5 19";
-                            stroke: Theme.danger;
-                            stroke-width: 2.5px;
+                        Text {
+                            height: 25%;
+                            color: Theme.danger;
+                            text: "HARDLINE TERMINATED";
+                        }
+
+                        Rectangle {
+                            background: Theme.border;
+                            height: 2px;
+                        }
+
+                        Rectangle {
+                            height: 6px;
+                        }
+
+                        Text {
+                            color: Theme.success;
+                            text: "SIGNAL_STATUS: ZERO LINK";
                         }
                     }
                 }
 
-                Text {
-                    text: "CALL ENDED";
-                    color: Theme.text-primary;
-                    font-size: 20px;
-                    font-weight: 800;
-                    horizontal-alignment: center;
-                    letter-spacing: 1px;
+                Path {
+                    width: 100%;
+                    height: 140px;
+                    stroke: Theme.border;
+                    stroke-width: 2px;
+                    commands: "M 0 15 L 8 11 L 16 19 L 24 12 L 32 18 L 40 13 L 48 17 L 56 14 L 62 5 L 67 25 L 72 15 L 220 15";
                 }
             }
         }
-
         // Inactive softkeys during 1.5s auto-return
         SoftkeyBar {
-            left-label: "";
-            right-label: "";
             left-enabled: false;
             right-enabled: false;
         }
