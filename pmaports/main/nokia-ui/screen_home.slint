@@ -1,11 +1,21 @@
-import { Theme, StatusBar, SoftkeyBar } from "ui_common.slint";
+import {  StatusBar, SoftkeyBar } from "ui_common.slint";
+
+global Theme {
+    out property  <color> bg: gray;
+    out property <color> danger: darkred;
+    out property <color> warning: yellow.darker(0.2);
+    out property <color> primary-text: #4DFF61;
+    out property <color> text-muted: darkgrey;
+    out property <color> text-disabled: grey;
+}
 
 // Screen 1: Home / Idle Screen (HOME_IDLE)
 export component HomeScreen inherits Rectangle {
     in property <bool> bt-connected: false;
-    in property <string> paired-device-name: "";
+    in property <int> bt-signal: -60;
+    in property <string> paired-device-name: "A neos mobile phone";
     in property <bool> slider-open: true;
-    in property <int> battery-percent: 85;
+    in property <int> battery-percent: 26;
     in property <bool> battery-charging: false;
     in property <string> status-banner: "";
 
@@ -14,120 +24,78 @@ export component HomeScreen inherits Rectangle {
 
     width: 240px;
     height: 320px;
-    background: Theme.bg;
 
-    VerticalLayout {
-        StatusBar {
-            status-text: root.bt-connected ? "CONNECTED" : "DISCONNECTED";
-            status-color: root.bt-connected ? Theme.success : Theme.warning;
-            battery-percent: root.battery-percent;
-            battery-charging: root.battery-charging;
-        }
+    Image {
+        source: @image-url("main_screen.png");
+        z: -100;
+    }
 
-        // Main Viewport
-        Rectangle {
-            vertical-stretch: 1;
+    Text {
+        text: battery-percent.to-fixed(0) + "%";
+        color: battery-percent < 10 ? Theme.danger : battery-percent < 25 ? Theme.warning : Theme.primary-text;
+        font-weight: 800;
+        x: 80px;
+        y: 18px;
+    }
 
-            VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-                alignment: center;
+    if(battery-percent < 10 && ! battery-charging):
+		Rectangle {
+			background: Theme.danger;
+			x: 36px;
+			y: 20px;
+			height: 13px;
+			width: 34px;
+			z: 1;
+		}
 
-                if root.status-banner != "": Rectangle {
-                    height: 28px;
-                    border-radius: 6px;
-                    background: Theme.surface;
-                    border-width: 1.5px;
-                    border-color: Theme.success;
+    for bar_n in 4: Rectangle {
+        width: 6px * clamp(battery-percent - bar_n * 25, 0, 25) / 25.0;
+        height: 7px;
+        y: 23px;
+        x: 38px + bar_n * (6px + 2px);
+        background: battery-percent >= 25 ? Theme.primary-text : Theme.warning;
+        z: 100;
+    }
+    Path { /* Charge icon */
+        width: 18px;
+        height: 22px;
+        x: 12px;
+        y: 15px;
+        fill: battery-charging ? #59FB69 : transparent;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 13 2 L 3 14 H 12 L 11 22 L 21 10 H 12 L 13 2 Z";
+    }
 
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: root.status-banner;
-                        color: Theme.success;
-                        font-size: 12px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
+    Path { /* BT icon */
+		width: 18px;
+        height: 28px;
+        y: 12px;
+        x: 133px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M 12 2 L 18 7 L 12 12 L 18 17 L 12 22 L 12 2 M 6 7 L 18 17 M 6 17 L 18 7";
+        stroke: root.bt-connected ? Theme.primary-text : Theme.text-muted;
+        stroke-width: 2px;
+    }
 
-                // Bluetooth status icon
-                HorizontalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 56px;
-                        height: 56px;
-                        border-radius: 28px;
-                        background: Theme.surface;
-                        border-width: 2px;
-                        border-color: root.bt-connected ? Theme.success : Theme.border;
+    Text {
+        private property <bool> paired: paired-device-name != "";
+        text: paired ? paired-device-name : "---";
+        y: 18px;
+        x: 150px;
+        width: 60px;
+        font-weight: 800;
+        overflow: elide;
+        color: paired ? bt-connected ? Theme.primary-text : Theme.text-disabled : Theme.danger;
+    }
 
-                        Path {
-                            x: 16px;
-                            y: 12px;
-                            width: 24px;
-                            height: 32px;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            commands: "M 12 2 L 18 7 L 12 12 L 18 17 L 12 22 L 12 2 M 6 7 L 18 17 M 6 17 L 18 7";
-                            stroke: root.bt-connected ? Theme.success : Theme.text-muted;
-                            stroke-width: 2px;
-                        }
-                    }
-                }
-
-                Text {
-                    text: "READY";
-                    color: Theme.text-primary;
-                    font-size: 22px;
-                    font-weight: 800;
-                    horizontal-alignment: center;
-                    letter-spacing: 1.5px;
-                }
-
-                if root.paired-device-name != "": Text {
-                    text: root.paired-device-name;
-                    color: root.bt-connected ? Theme.accent : Theme.text-muted;
-                    font-size: 13px;
-                    horizontal-alignment: center;
-                    overflow: elide;
-                }
-
-                // Slider state pill
-                HorizontalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 150px;
-                        height: 28px;
-                        border-radius: 6px;
-                        background: Theme.surface;
-                        border-width: 1px;
-                        border-color: Theme.border;
-
-                        Text {
-                            text: root.slider-open ? "SLIDER: OPEN" : "SLIDER: CLOSED";
-                            color: root.slider-open ? Theme.accent : Theme.text-muted;
-                            font-size: 12px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
-        }
-
-        SoftkeyBar {
-            left-label: "PAIR";
-            right-label: "OFF";
-            left-color: Theme.accent;
-            right-color: Theme.text-primary;
-            left-clicked => { root.pair-clicked(); }
-            right-clicked => { root.off-clicked(); }
-        }
+    for db_bar in clamp((100 + bt-signal) / 25 + 0.5,0,4): Rectangle {
+        private property <physical-length> vGap: (3 - db_bar) * 3px;
+        background: Theme.primary-text;
+        y: 18px + vGap;
+        x: 211px + db_bar * 4px;
+        height: 15px - vGap;
+        width: 3px;
     }
 }

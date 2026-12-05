@@ -3,6 +3,7 @@
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$/pmbootstrap">
       <sourceFolder url="file://$MODULE_DIR$/pmbootstrap/src" />
+      <excludeFolder url="file://$MODULE_DIR$/pmbootstrap/.venv" />
     </content>
     <orderEntry type="sourceFolder" forTests="false" />
   </component>

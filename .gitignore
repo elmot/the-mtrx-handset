@@ -3,3 +3,4 @@ venv
 .config/*
 activate.sh
 *.img
+.slint-tools/

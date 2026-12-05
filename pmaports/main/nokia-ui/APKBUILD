@@ -1,11 +1,11 @@
 # Maintainer:
 pkgname=nokia-ui
 pkgver=0.1.0
-pkgrel=19
-pkgdesc="Minimal Python + Slint KMS/DRM UI for Nokia 8110 4G"
+pkgrel=2
+pkgdesc="Python + Slint KMS/DRM UI for Nokia 8110 4G"
 url="https://postmarketos.org"
 arch="noarch"
-license="GPL-2.0-only"
+license="GPL-3.0"
 options="!check net" # pip fetches pure-Python dependencies during build
 depends="dbus font-dejavu font-terminus py3-slint python3"
 makedepends="py3-pip py3-poetry-core py3-setuptools py3-wheel"
@@ -32,6 +32,9 @@ source="
 	screen_power_off.slint
 	nokia-ui.initd
 	nokia-ui-openrc.post-install
+	background.png
+	incoming.png
+	main_screen.png
 "
 builddir="$srcdir"
 
@@ -47,17 +50,19 @@ build() {
 }
 
 package() {
-	install -Dm755 "$builddir/main.py" \
-		"$pkgdir/usr/share/nokia-ui/main.py"
-	for _py in \
+	for _file in \
+		incoming.png \
+		main_screen.png \
+		background.png \
+		main.py \
 		bluetooth_authorization_agent.py \
 		bluetooth_manager.py \
 		display_backlight_agent.py \
 		battery_monitor_agent.py \
 		vibrator.py
 	do
-		install -Dm644 "$builddir/$_py" \
-			"$pkgdir/usr/share/nokia-ui/$_py"
+		install -Dm644 "$builddir/$_file" \
+			"$pkgdir/usr/share/nokia-ui/$_file"
 	done
 	cp -a "$builddir/_vendor"/. "$pkgdir/usr/share/nokia-ui/"
 	install -Dm644 "$builddir/nokia-ui-dbus.conf" \
@@ -86,10 +91,10 @@ ec00a94a379257a830ce30f687262117ac0fcd4260eb61e56c51967e4ad6ade507512eb354dd7fd8
 82b55baa8feca445c0d2a02b5316bf68909a04e97b7f55c8ce722e04e5512d7e05e7bad3651ddc98261b0934e05e943926de218df51ceafda3da8812ac4ce5fd  requirements.txt
 db2893032da9402070a0d2a5d46a62e049ab1b6d542d602cd3fb0810b25b5ef4ae28f37f933f6e495036d1cf48817b118db852615b3b425b66aba847ead2a8e5  nokia-ui-dbus.conf
 e5d3f3bd86f1ed7d57a709327e381468dc4805d8f1e495d98a3ba3b4c1635b92d49e1216455f8355b36434997429002859207cb06afc8249ee32ac828d6fef22  main.slint
-be1eb45e0b652d9aff4791f9de9987ca3478cc78a0e7f62811a3e0204466c47b8e360f7923895a0c8c29eaeb8da87e8dbfd0c7d5f7e89ecbf5f4f1ed33a23716  main_view.slint
-1ffa3b972326c99935722c61821c1f2b682683d10d6f121fa47fa46c163747e7330ecea8db7b7527c3555abc0f3960faac590d175ccc57ea698ea0f33a514495  ui_common.slint
-8a5ed0ae3fbe496295b63e1d82ce2419f5aba5d93cc261b46bf5b3a2419405112e035551495a157a648a0516912dc0bf94613b9c7261b1c4067f32ecc76ff643  screen_home.slint
-ec3d062c2c9016a3c82b9693ffe4f1ac85cc17de7fdaf9aedc295b1f1d71eb73f9c998d33c5bee677ab8a48dcd5d6c1246394344c90b1cbe9c6a7384b2a2d7f6  screen_incoming_call.slint
+67f045e266bb3f96e0684198801f6d6cca511acf76a4027245b94d8a0493a36d31bee005012a8d14cba26f1384c6cc83dcb2c27dff4bf195b8bf8489f392cba2  main_view.slint
+fea8bf5d5a5479f195fd5b3b0ae90b0be9cd021026a9453c5c09c4b24ee059d2a3074c9e866197ba97cddbbdd6c364cc1a2cc734245b5cdaf95d166efe837061  ui_common.slint
+ef8891185248df3ad8df331cab0dbdf66d2a731b5e6129fabd2ab6ada1348e25de07d598a8e81910bc7a575b7fa2455b2da34761757b00207cb118ae434b56b4  screen_home.slint
+1305a654908d7bffb9b890599b2ad0850a7716dc75f0dce9174b126693f34ca95b9370772d7798306d72c2b6a2fcf916603d78ce61026f3b7cad1435f1b307f9  screen_incoming_call.slint
 84fba67a008617326369afaadfd1023845dc1acf0dce25ff3a1086094d66e1c4782f85bfbc54621b4fdf7e0cea66dbbe5f55216e5d0af7521d2f53735232b11f  screen_active_call.slint
 7dbd45379f998ee4c2fa08ff4dde34355d33fb0b2bb15487581e68b8a91101cebabbd919585d83dc5147fd708c79b760482c1598c99d91df520dde22f95f7da1  screen_call_ended.slint
 81042e4bbf5b3f3fd7abf1d7cfd1eeb0634f4676ff5ba9f82e8210fc7d2d77d8e6f937f64a217a57957317ede8b2932f4907d8f54693914f4188884756f31081  screen_unpair.slint
@@ -97,4 +102,7 @@ d0aa6c27197542ead7f71ffae3084506946168e28d3c23b1289a1342e2698cd60bea4eeceaba29bd
 fb3941e21bd0c7163e3cc9380ac87f90f3dc78b4af2c6a1fb8652f49262e33f3f7b7e8f850766f695b00a24a7c1241577063d0c9487d186121ce18e716a11041  screen_power_off.slint
 dd4e616936fc83dbd5694ecfc0e0e2eca29c5ed619972b8798d57aad29f9dd62f3b8a32cb6d277dcc8557fcbefdcedf89a0b557b5edd3d1fe5519d87de96f9e7  nokia-ui.initd
 b2bfe6d658ab4dd0f63dba59d9b03ba571785b94fd607d33865879ebedfef21ccc16af2d478b45f724fe77a90d0751ca14dc8fed839aea96639cfd0fa673e2d8  nokia-ui-openrc.post-install
+5cb475b2fba378aee662d0bbcc0c57441db2149fbd82bf9daecf8e755c9b24c370e9dbfcd4b0994abed880555401dde0c384821e077c4b8805c70367049013b2  background.png
+1cf7ab0dd97d129645a87a435681471ec0f23f56dde92105525276d926e09d364f510c1fcbc61b5b1c4d42d2d42cb1650fc881e29eba2cc688cc701c84324e39  incoming.png
+8ff4bbee2e8b462d272f20bb1ebfede1e81fce45e15e5fdec51df94612e4c5f2e0c43e918c232928e38d25348ff52791cb8117b603dabddefe155d84bb745cf9  main_screen.png
 "
