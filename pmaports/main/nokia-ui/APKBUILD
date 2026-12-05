@@ -1,7 +1,7 @@
 # Maintainer:
 pkgname=nokia-ui
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Python + Slint KMS/DRM UI for Nokia 8110 4G"
 url="https://postmarketos.org"
 arch="noarch"
@@ -13,6 +13,7 @@ subpackages="$pkgname-openrc"
 install="$pkgname-openrc.post-install"
 source="
 	main.py
+	audio_routing.py
 	bluetooth_authorization_agent.py
 	bluetooth_manager.py
 	display_backlight_agent.py
@@ -55,6 +56,7 @@ package() {
 		main_screen.png \
 		background.png \
 		main.py \
+		audio_routing.py \
 		bluetooth_authorization_agent.py \
 		bluetooth_manager.py \
 		display_backlight_agent.py \
@@ -82,7 +84,8 @@ openrc() {
 		"$subpkgdir/etc/runlevels/default/nokia-ui"
 }
 sha512sums="
-5b95b55659c559e08497ad73b6ba95a9ca35ef8784d8e0a627d5e88be1fe1253b4c764b450dd18910d27ad36fdd7c88839a6cc4709689016b4fb6d73e589acc1  main.py
+57a920dfb1165aacbab26483896890a61d206f284420552042a39ce0cb901be76147ae760c2d2d341a7106f5599c0a874b37401fd51ddd6d679e3505da5df306  main.py
+4928fe58c58e33d1a6d5d241bc1a5d0c1e795b4d05564d355d0679bc58abfdda9b90244f1dd247983b6587d3306404f72da885d934f6dfd3b1f04896768aaa66  audio_routing.py
 3c10fe032bf500a23dc3d95aa2be5551d4616748e6daeb148bb210122e9a25641270d7f0708ad578a2b039e1404e7add8aceeeeaa5cf005f8c6807f23a55f7d7  bluetooth_authorization_agent.py
 b5e1d61af8235e2ba5014feadb712d8b579e215d4d305e6207e1e00e46b13f4a08176b0598749547d148fb8d434e3b7c17c6ca684014d699a98e97ffe8d17b79  bluetooth_manager.py
 edb13cd6afc205c8247e3ca7ebbb54112391551544d0632c6e4447b2b6a52ccb77b072896f8e28b9e9c7d2c85c786973301875da478b58d3f76b68dc5b13f0c2  display_backlight_agent.py
