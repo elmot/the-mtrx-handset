@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 import subprocess
-from typing import Optional
+from typing import Callable, Optional
 
 PW_CARD = "alsa_card.platform-7702000.sound"
 PW_DEFAULT_PROFILE = "HiFi (Mic1, Speaker)"
@@ -10,9 +12,10 @@ PW_DEFAULT_SOURCE = "alsa_input.platform-7702000.sound.HiFi__Mic1__source"
 
 
 class AudioRouter:
-    """Routes PipeWire/PulseAudio sinks, sources, and card profiles via pactl."""
+    """Routes audio output via nokia-bt-hfp and PipeWire/PulseAudio fallback."""
 
-    def __init__(self) -> None:
+    def __init__(self, hfp_cmd: Optional[Callable[[str], str]] = None) -> None:
+        self._hfp_cmd = hfp_cmd
         self._ring_routed = False
         self._saved_output: Optional[str] = None
 
@@ -40,6 +43,14 @@ class AudioRouter:
 
     def route_output(self, mode: str) -> bool:
         mode_lower = mode.lower()
+        if mode_lower not in ("earpiece", "speaker", "headphones"):
+            mode_lower = "earpiece"
+        if self._hfp_cmd is not None:
+            reply = self._hfp_cmd(mode_lower)
+            if reply.startswith("OK"):
+                # nokia-bt-hfp updates ALSA mixers immediately if SCO is active
+                # and sets PipeWire defaults only when SCO is idle.
+                return True
         if mode_lower == "headphones":
             ok_prof = self.set_card_profile(PW_HPH_PROFILE)
             ok_sink = self.set_default_sink(PW_HPH_SINK)
@@ -57,10 +68,13 @@ class AudioRouter:
         self._ring_routed = True
         self.route_output("speaker")
 
-    def restore_after_ring(self) -> None:
+    def restore_after_ring(self, current_output: str = "") -> None:
         if not self._ring_routed:
             return
         self._ring_routed = False
-        if self._saved_output:
-            self.route_output(self._saved_output)
-            self._saved_output = None
+        saved = self._saved_output
+        self._saved_output = None
+        if current_output.lower() == "headphones":
+            return
+        if saved:
+            self.route_output(saved)

@@ -265,7 +265,7 @@ class NokiaUi:
 
         self.backlight = DisplayBacklightAgent(self.ev_queue)
         self.vibrator = Vibrator()
-        self.audio_router = AudioRouter()
+        self.audio_router = AudioRouter(hfp_cmd=send_hfp_cmd)
         self.evdev = EvdevInputReader(self.ev_queue)
         self.bluez = BluezManager(self.ev_queue)
         self.battery = BatteryMonitorAgent(vibrator=self.vibrator)
@@ -397,7 +397,6 @@ class NokiaUi:
             self.win.speaker_mode = not self.win.speaker_mode
             self.win.audio_sink_label = "SPEAKER" if self.win.speaker_mode else "EARPIECE"
             self.audio_router.route_output("speaker" if self.win.speaker_mode else "earpiece")
-            send_hfp_cmd("speaker" if self.win.speaker_mode else "earpiece")
         elif self._is_screen("unpair"):
             self.set_screen("home")
         elif self._is_screen("pairing") and self.win.pairing_timed_out:
@@ -412,6 +411,7 @@ class NokiaUi:
             self.set_screen("power_off")
         elif self._is_screen("incoming_call"):
             self._stop_ringer()
+            self.audio_router.restore_after_ring(self.win.audio_sink_label)
             send_hfp_cmd("hangup")
             self.set_screen("home")
             self.backlight.on_call_state("idle")
@@ -443,6 +443,7 @@ class NokiaUi:
             return
         if self._is_screen("incoming_call"):
             self._stop_ringer()
+            self.audio_router.restore_after_ring(self.win.audio_sink_label)
             send_hfp_cmd("hangup")
             self.set_screen("home")
             self.backlight.on_call_state("idle")
@@ -576,12 +577,12 @@ class NokiaUi:
             if self._is_screen("pairing"):
                 self._stop_pairing()
             self._stop_ringer()
-            self.audio_router.restore_after_ring()
+            self.audio_router.restore_after_ring(self.win.audio_sink_label)
             self.backlight.on_call_state("active")
             self.set_screen("active_call")
         elif state == "idle":
             self._stop_ringer()
-            self.audio_router.restore_after_ring()
+            self.audio_router.restore_after_ring(self.win.audio_sink_label)
             if self._is_screen("active_call"):
                 self._enter_call_ended()
             elif self._is_screen("incoming_call"):

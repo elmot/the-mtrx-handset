@@ -17,6 +17,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #define HFP_RATE 8000
 #define HFP_CHANNELS 1
@@ -803,7 +806,7 @@ static void dual_mic_nc_process(struct alsa_bridge *br, const int16_t *pri,
 		float ratio_sq = (float)(sum_pri / sum_ref);
 		if (ratio_sq < br->bg_ratio_sq * 1.96f)
 			br->bg_ratio_sq = 0.98f * br->bg_ratio_sq + 0.02f * ratio_sq;
-		adapt = (ratio_sq <= br->bg_ratio_sq * 1.8225f);
+		adapt = (ratio_sq <= br->bg_ratio_sq * 1.35f);
 	}
 
 	for (int i = 0; i < HFP_FRAME_SAMPLES; i++) {
@@ -821,12 +824,41 @@ static void dual_mic_nc_process(struct alsa_bridge *br, const int16_t *pri,
 			br->nlms_norm = 0.0f;
 		h = &br->nlms_hist[p];
 
+#ifdef __ARM_NEON
+		{
+			float32x4_t acc0 = vdupq_n_f32(0.0f);
+			float32x4_t acc1 = vdupq_n_f32(0.0f);
+			for (int k = 0; k < NLMS_TAPS; k += 8) {
+				acc0 = vmlaq_f32(acc0, vld1q_f32(&br->nlms_w[k]),
+						 vld1q_f32(&h[k]));
+				acc1 = vmlaq_f32(acc1, vld1q_f32(&br->nlms_w[k + 4]),
+						 vld1q_f32(&h[k + 4]));
+			}
+			acc0 = vaddq_f32(acc0, acc1);
+			float32x2_t sum2 = vadd_f32(vget_low_f32(acc0),
+						    vget_high_f32(acc0));
+			est = vget_lane_f32(vpadd_f32(sum2, sum2), 0);
+		}
+#else
 		for (int k = 0; k < NLMS_TAPS; k++)
 			est += br->nlms_w[k] * h[k];
+#endif
 		err = (float)pri[i] - est;
 
 		if (adapt) {
-			float step = 0.08f * err / (500000.0f + br->nlms_norm);
+			float step = 0.04f * err / (500000.0f + br->nlms_norm);
+#ifdef __ARM_NEON
+			float32x4_t vstep = vdupq_n_f32(step);
+			float32x4_t vmax = vdupq_n_f32(12.0f);
+			float32x4_t vmin = vdupq_n_f32(-12.0f);
+			for (int k = 0; k < NLMS_TAPS; k += 4) {
+				float32x4_t vw = vld1q_f32(&br->nlms_w[k]);
+				float32x4_t vh = vld1q_f32(&h[k]);
+				vw = vmlaq_f32(vw, vstep, vh);
+				vw = vminq_f32(vmaxq_f32(vw, vmin), vmax);
+				vst1q_f32(&br->nlms_w[k], vw);
+			}
+#else
 			for (int k = 0; k < NLMS_TAPS; k++) {
 				float w = br->nlms_w[k] + step * h[k];
 				if (w > 12.0f)
@@ -835,6 +867,7 @@ static void dual_mic_nc_process(struct alsa_bridge *br, const int16_t *pri,
 					w = -12.0f;
 				br->nlms_w[k] = w;
 			}
+#endif
 		}
 
 		if (err > 32767.0f)
@@ -846,8 +879,25 @@ static void dual_mic_nc_process(struct alsa_bridge *br, const int16_t *pri,
 
 	/* Refresh running energy once per 20 ms frame to prevent float drift */
 	hist = &br->nlms_hist[br->nlms_pos];
+#ifdef __ARM_NEON
+	{
+		float32x4_t acc0 = vdupq_n_f32(0.0f);
+		float32x4_t acc1 = vdupq_n_f32(0.0f);
+		for (int k = 0; k < NLMS_TAPS; k += 8) {
+			float32x4_t v0 = vld1q_f32(&hist[k]);
+			float32x4_t v1 = vld1q_f32(&hist[k + 4]);
+			acc0 = vmlaq_f32(acc0, v0, v0);
+			acc1 = vmlaq_f32(acc1, v1, v1);
+		}
+		acc0 = vaddq_f32(acc0, acc1);
+		float32x2_t sum2 = vadd_f32(vget_low_f32(acc0),
+					    vget_high_f32(acc0));
+		norm = vget_lane_f32(vpadd_f32(sum2, sum2), 0);
+	}
+#else
 	for (int k = 0; k < NLMS_TAPS; k++)
 		norm += hist[k] * hist[k];
+#endif
 	br->nlms_norm = norm;
 }
 
@@ -913,6 +963,7 @@ static void *uplink_worker(void *arg)
 				memset(br->nlms_hist, 0, sizeof(br->nlms_hist));
 				br->nlms_pos = 0;
 				br->nlms_norm = 0.0f;
+				br->bg_ratio_sq = 1.5f;
 			}
 			if (br->prep)
 				speex_preprocess_ctl(br->prep,
@@ -1024,7 +1075,7 @@ void alsa_bridge_destroy(struct alsa_bridge *br)
 
 int alsa_bridge_start(struct alsa_bridge *br)
 {
-	int rate = HFP_RATE, val_on = 1, val_off = 0, noise_db = -18, rc;
+	int rate = HFP_RATE, val_on = 1, val_off = 0, noise_db = -10, rc;
 
 	if (!br)
 		return -EINVAL;
@@ -1069,7 +1120,7 @@ int alsa_bridge_start(struct alsa_bridge *br)
 	memset(br->nlms_hist, 0, sizeof(br->nlms_hist));
 	br->nlms_pos = 0;
 	br->nlms_norm = 0.0f;
-	br->bg_ratio_sq = 49.0f; /* 7.0^2 */
+	br->bg_ratio_sq = 1.5f;
 	br->xruns = 0;
 	br->stop_req = false;
 	br->failed = false;
