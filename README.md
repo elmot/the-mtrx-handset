@@ -15,7 +15,7 @@
 <a href="https://slint.dev/"><img alt="Static Badge" src="https://img.shields.io/badge/UI-gray?logo=slint&label=Slint&labelColor=white"></a>
   </p>
 </td>
-    <td>  <img src="splash/splash.png" alt="the-mtrx-handset logo" align="right"/>
+    <td>  <img src="demo_a.webp" alt="the-mtrx-handset logo" align="right"/>
 </td>
   </tr>
 </table>
